@@ -140,3 +140,53 @@ def test_webui_preview_rejects_outside_path(live_webui_url: str) -> None:
     with pytest.raises(urllib.error.HTTPError) as exc_info:
         _NO_PROXY_OPENER.open(f"{live_webui_url}/api/preview?path={bad_path}", timeout=10)
     assert exc_info.value.code == 403
+
+
+def test_webui_static_fidelity_controls_and_hifi_diagnose(live_webui_url: str) -> None:
+    with _NO_PROXY_OPENER.open(f"{live_webui_url}/", timeout=10) as resp:
+        html = resp.read().decode("utf-8")
+        assert resp.status == 200
+        assert "badge-fidelity" in html
+
+    with _NO_PROXY_OPENER.open(f"{live_webui_url}/app.js", timeout=10) as resp:
+        js = resp.read().decode("utf-8")
+        assert resp.status == 200
+        for key in (
+            "card-fidelity-controls",
+            "refine_window_boundaries",
+            "use_oblate_earth_shadow",
+            "interpolate_shadow_boundaries",
+            "use_geodetic_station_normal",
+            "check_relay_earth_occlusion",
+            "conical_penumbra",
+        ):
+            assert key in js
+
+    f4_lw = json.loads((PRESETS_F4 / "launch_window.json").read_text(encoding="utf-8"))
+    f4_strategy = json.loads((PRESETS_F4 / "maneuver_strategy.json").read_text(encoding="utf-8"))
+    hifi_cfg = {
+        **f4_lw,
+        "refine_window_boundaries": True,
+        "boundary_refine_tol_s": 5.0,
+        "shadow_model": "conical_penumbra",
+        "use_oblate_earth_shadow": True,
+        "interpolate_shadow_boundaries": True,
+        "use_geodetic_station_normal": True,
+        "check_relay_earth_occlusion": True,
+    }
+    status, res = _post_json(
+        f"{live_webui_url}/api/diagnose",
+        {
+            "orbit_history_csv": str(PRESETS_F4 / "full_orbit_history.csv"),
+            "maneuver_strategy": f4_strategy,
+            "launch_window_config": hifi_cfg,
+            "launch_utc": "2026-05-15T08:00:00Z",
+            "window_start_utc": "2026-05-15T07:18:00Z",
+            "window_end_utc": "2026-05-15T09:06:00Z",
+        },
+    )
+    assert status == 200
+    assert res["ok"] is True
+    assert res["data"]["passed_count"] == 11
+    # Conical penumbra + interpolation should reflect > 31 min longest shadow and fractional first-orbit shadow
+    assert res["data"]["longest_shadow_min"] > 31.0

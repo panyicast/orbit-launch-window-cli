@@ -928,6 +928,71 @@ table.data-table tbody tr.selected-row {
 .switch-card-title { font-size: 12px; font-weight: 500; color: var(--text-primary); white-space: nowrap; }
 .switch-card-sub { font-size: 10.5px; color: var(--text-muted); white-space: nowrap; }
 
+.switch-card.active-hi-fi {
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(14, 28, 48, 0.9);
+}
+
+.mini-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.mini-switch-row.active {
+  border-color: rgba(56, 189, 248, 0.4);
+  background: rgba(14, 28, 48, 0.85);
+}
+
+.mini-switch-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.mini-switch-title {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.mini-switch-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+  line-height: 1.2;
+}
+
+.fidelity-seg-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  width: 100%;
+}
+
+.fidelity-seg-3 .seg-btn {
+  text-align: center;
+  padding: 4px 4px;
+  font-size: 11px;
+}
+
+.fidelity-preset-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fidelity-preset-bar .btn {
+  flex: 1;
+  justify-content: center;
+}
+
 /* Scrubber Card (Module 3) */
 .scrubber-card {
   background: var(--bg-surface);

@@ -152,6 +152,55 @@
     return null;
   }
 
+  function getFidelitySummary(cfg) {
+    const c = cfg || {};
+    const shadowMap = {
+      cylindrical: "圆柱地影",
+      conical_umbra: "锥形本影",
+      conical_penumbra: "锥形半影",
+    };
+    const shadowModel = c.shadow_model || "cylindrical";
+    const tags = [];
+    if (c.refine_window_boundaries) tags.push(`边界二分 ${c.boundary_refine_tol_s ?? 5}s`);
+    if (shadowModel !== "cylindrical") tags.push(shadowMap[shadowModel] || shadowModel);
+    if (c.use_oblate_earth_shadow) tags.push("WGS84 扁球地影");
+    if (c.interpolate_shadow_boundaries) tags.push("过零插值地影");
+    if (c.use_geodetic_station_normal) tags.push("地面站大地法向");
+    if (c.check_relay_earth_occlusion) tags.push("中继地球遮挡");
+    return {
+      activeCount: tags.length,
+      tags,
+      isHighFidelity: tags.length > 0,
+      shadowModel,
+      shadowLabel: shadowMap[shadowModel] || "圆柱地影",
+    };
+  }
+
+  function applyFidelityPreset(mode) {
+    if (!state.config) return;
+    if (mode === "hifi") {
+      state.config.refine_window_boundaries = true;
+      state.config.boundary_refine_tol_s = Number(state.config.boundary_refine_tol_s) || 5.0;
+      state.config.shadow_model = "conical_penumbra";
+      state.config.use_oblate_earth_shadow = true;
+      state.config.interpolate_shadow_boundaries = true;
+      state.config.use_geodetic_station_normal = true;
+      state.config.check_relay_earth_occlusion = true;
+      toast("已切换为全高保真物理与 5s 边界精化模式", "success");
+    } else {
+      state.config.refine_window_boundaries = false;
+      state.config.shadow_model = "cylindrical";
+      state.config.use_oblate_earth_shadow = false;
+      state.config.interpolate_shadow_boundaries = false;
+      state.config.use_geodetic_station_normal = false;
+      state.config.check_relay_earth_occlusion = false;
+      toast("已恢复标准 F4 物理口径", "info");
+    }
+    state.diagData = null;
+    updateBadges();
+    renderActiveModule();
+  }
+
   function updateBadges() {
     const up = state.selectedUpstream;
     const bUp = $("badge-upstream");
@@ -180,6 +229,19 @@
 
     const bNet = $("badge-network");
     if (bNet) bNet.textContent = `${gOn}站+${rOn}星`;
+    const bFid = $("badge-fidelity");
+    if (bFid) {
+      const fid = getFidelitySummary(state.config);
+      if (fid.isHighFidelity) {
+        bFid.className = "pill pill-amber";
+        bFid.innerHTML = `<span class="dot"></span>高保真 · ${fid.activeCount}项`;
+        bFid.title = `已启用高精度选项：${fid.tags.join(" / ")}（点击管理）`;
+      } else {
+        bFid.className = "pill pill-cobalt";
+        bFid.innerHTML = `标准物理`;
+        bFid.title = "当前使用 F4 标准圆柱/地心口径（点击配置高精度选项）";
+      }
+    }
     const nbC = $("nav-badge-constraints");
     if (nbC) nbC.textContent = String(cOn);
     const nbN = $("nav-badge-network");
@@ -549,6 +611,94 @@
               </div>
             </div>
 
+            <!-- Card 4: High-Fidelity Physical & Boundary Refinement Models -->
+            ${(() => {
+              const fid = getFidelitySummary(cfg);
+              const refineOn = Boolean(cfg.refine_window_boundaries);
+              return `
+            <div class="card" id="card-fidelity-controls">
+              <div class="card-header" style="padding:8px 11px;">
+                <span class="card-title" style="font-size:12px;">物理精度与边界精化</span>
+                <span class="pill ${fid.isHighFidelity ? "pill-amber" : "pill-cobalt"}" style="padding:1px 7px; font-size:10px;">
+                  ${fid.isHighFidelity ? `高保真 · ${fid.activeCount}项` : "标准 F4"}
+                </span>
+              </div>
+              <div class="card-body" style="padding:10px 11px; display:flex; flex-direction:column; gap:7px;">
+                <div class="fidelity-preset-bar">
+                  <button type="button" class="btn btn-xs ${!fid.isHighFidelity ? "btn-primary" : ""}" id="btn-fid-standard">标准 F4 口径</button>
+                  <button type="button" class="btn btn-xs ${fid.activeCount >= 5 ? "btn-primary" : ""}" id="btn-fid-hifi">一键全高保真</button>
+                </div>
+
+                <div class="field-group">
+                  <label><span>地影几何模型</span><span class="mono" style="font-size:10px; color:#38bdf8;">${fid.shadowLabel}</span></label>
+                  <div class="seg-control fidelity-seg-3" id="shadow-model-toggle">
+                    <button type="button" class="seg-btn ${fid.shadowModel === "cylindrical" ? "active" : ""}" data-model="cylindrical" title="标准圆柱地影模型">圆柱</button>
+                    <button type="button" class="seg-btn ${fid.shadowModel === "conical_umbra" ? "active" : ""}" data-model="conical_umbra" title="考虑太阳视半径 0.2666° 的锥形本影">锥形本影</button>
+                    <button type="button" class="seg-btn ${fid.shadowModel === "conical_penumbra" ? "active" : ""}" data-model="conical_penumbra" title="考虑太阳视半径的锥形半影外包络（高轨远地点偏保守）">锥形半影</button>
+                  </div>
+                </div>
+
+                <div class="mini-switch-row ${refineOn ? "active" : ""}" title="粗扫检出窗口后对前沿/后沿执行二分精化，兼顾速度与秒级精度">
+                  <div class="mini-switch-info">
+                    <span class="mini-switch-title">窗口边界二分精化</span>
+                    <span class="mini-switch-sub">粗扫后秒级收敛前后沿</span>
+                  </div>
+                  <div class="row-gap" style="gap:6px;">
+                    <div class="input-with-unit" style="width:66px; ${refineOn ? "" : "opacity:0.45;"}">
+                      <input id="inp-refine-tol" type="number" step="1" min="0.5" class="input-num" style="padding:2px 20px 2px 6px; font-size:11px;" value="${cfg.boundary_refine_tol_s ?? 5.0}" ${refineOn ? "" : "disabled"} />
+                      <span class="input-unit" style="font-size:10px; right:5px;">s</span>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" class="fid-switch" data-key="refine_window_boundaries" ${refineOn ? "checked" : ""} />
+                      <span class="switch-slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                ${[
+                  {
+                    key: "use_oblate_earth_shadow",
+                    title: "WGS84 扁球地影",
+                    sub: "极半径扁率修正 (~21.4 km)",
+                    tip: "采用 WGS84 椭球地球模型计算地影与中继星地球遮挡",
+                  },
+                  {
+                    key: "interpolate_shadow_boundaries",
+                    title: "地影过零线性插值",
+                    sub: "消除采样步长量化阶梯",
+                    tip: "利用入影/出影边界过零插值计算精确连续地影时长",
+                  },
+                  {
+                    key: "use_geodetic_station_normal",
+                    title: "地面站 WGS84 大地法向",
+                    sub: "修正中纬度 ~0.19° 仰角偏差",
+                    tip: "使用椭球面大地天顶法向替代地心径向计算地面站仰角",
+                  },
+                  {
+                    key: "check_relay_earth_occlusion",
+                    title: "中继星地球遮挡检测",
+                    sub: "过滤低轨背侧穿地假阳性",
+                    tip: "检查航天器至 GEO 中继星视线线段是否穿过地球本体",
+                  },
+                ]
+                  .map(
+                    (sw) => `
+                <div class="mini-switch-row ${cfg[sw.key] ? "active" : ""}" title="${sw.tip}">
+                  <div class="mini-switch-info">
+                    <span class="mini-switch-title">${sw.title}</span>
+                    <span class="mini-switch-sub">${sw.sub}</span>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" class="fid-switch" data-key="${sw.key}" ${cfg[sw.key] ? "checked" : ""} />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>`
+                  )
+                  .join("")}
+              </div>
+            </div>`;
+            })()}
+
             <!-- Quick Links to Constraints & Network Modules -->
             <button class="accordion-btn" id="btn-jump-constraints">
               <span>约束规则表（${cOnCount}/${cRows.length} 启用）</span>
@@ -665,6 +815,32 @@
     bindNum("inp-sun-max", "burn_sun_angle_max_deg");
     bindNum("inp-gs-el", "ground_station_min_elevation_deg");
     bindNum("inp-gs-th", "ground_station_max_theta_st_deg");
+    $("inp-refine-tol")?.addEventListener("change", (e) => {
+      const v = Number(e.target.value);
+      if (Number.isFinite(v) && v >= 0.5) {
+        state.config.boundary_refine_tol_s = v;
+        updateBadges();
+      }
+    });
+
+    $("btn-fid-standard")?.addEventListener("click", () => applyFidelityPreset("standard"));
+    $("btn-fid-hifi")?.addEventListener("click", () => applyFidelityPreset("hifi"));
+    $("shadow-model-toggle")?.querySelectorAll(".seg-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.config.shadow_model = b.dataset.model;
+        state.diagData = null;
+        updateBadges();
+        renderActiveModule();
+      });
+    });
+    stage.querySelectorAll(".fid-switch").forEach((el) => {
+      el.addEventListener("change", () => {
+        state.config[el.dataset.key] = el.checked;
+        state.diagData = null;
+        updateBadges();
+        renderActiveModule();
+      });
+    });
 
     $("inp-start-utc")?.addEventListener("change", (e) => {
       const u = inputLocalToUtc(e.target.value);
@@ -733,6 +909,13 @@
         body.innerHTML = `<div class="empty-box">暂无可行发射窗口结果。请点击「运行发射窗口扫描」。</div>`;
         return;
       }
+      const showSec =
+        Boolean(state.config?.refine_window_boundaries) ||
+        wins.some(
+          (w) =>
+            (w.window_start_utc && !String(w.window_start_utc).endsWith(":00Z")) ||
+            (w.window_end_utc && !String(w.window_end_utc).endsWith(":00Z"))
+        );
       body.innerHTML = `
         <div class="table-wrap">
           <table class="data-table">
@@ -756,10 +939,10 @@
                   (w, i) => `
                 <tr class="${i === state.selectedWindowIdx ? "selected-row" : ""}" data-widx="${i}">
                   <td class="mono" style="color:#34d399; font-weight:600;">W${i + 1}</td>
-                  <td class="mono">${esc(utcToDisplay(w.window_start_utc))}</td>
-                  <td class="mono">${esc(utcToDisplay(w.window_end_utc))}</td>
-                  <td class="mono num-col" style="font-weight:600;">${Number(w.duration_min).toFixed(1)} min</td>
-                  <td class="mono">${esc(utcToDisplay(w.t0_start_utc))}</td>
+                  <td class="mono">${esc(utcToDisplay(w.window_start_utc, showSec))}</td>
+                  <td class="mono">${esc(utcToDisplay(w.window_end_utc, showSec))}</td>
+                  <td class="mono num-col" style="font-weight:600;">${Number(w.duration_min).toFixed(showSec ? 2 : 1)} min</td>
+                  <td class="mono">${esc(utcToDisplay(w.t0_start_utc, showSec))}</td>
                   <td class="mono num-col">${Number(w.first_orbit_shadow_min).toFixed(1)} min</td>
                   <td class="mono num-col">${Number(w.window_start_longest_shadow_min).toFixed(1)} / ${Number(w.window_end_longest_shadow_min).toFixed(1)} min</td>
                   <td><span class="pill pill-amber">${esc(w.window_start_constraint)}</span></td>
@@ -937,6 +1120,7 @@
       { v: "ground_visible", label: "地面站可见 (ground_visible)", pill: "pill-cyan" },
       { v: "ground_or_relay_visible", label: "站/星任一可见", pill: "pill-cobalt" },
       { v: "theta_s", label: "点火太阳角 (theta_s)", pill: "pill-crimson" },
+      { v: "inclination", label: "轨道倾角 (inclination)", pill: "pill-cobalt" },
     ];
 
     const gsList = allGroundStations();
@@ -985,6 +1169,7 @@
                       <th>结束 / 表达式</th>
                       <th class="num-col">解析区间 (min)</th>
                       <th>约束类型</th>
+                      <th>行阈值覆盖</th>
                       <th>测控范围</th>
                       <th>操作</th>
                     </tr>
@@ -995,6 +1180,8 @@
                         const sVal = resolveExprMin(r.start_min);
                         const eVal = resolveExprMin(r.end_min);
                         const resolvedStr = sVal !== null && eVal !== null ? `${sVal.toFixed(1)}–${eVal.toFixed(1)}` : "--";
+                        const supportsThreshold = r.condition_type === "theta_s" || r.condition_type === "inclination";
+                        const thVal = r.threshold === null || r.threshold === undefined || r.threshold === "" ? "" : String(r.threshold);
                         return `
                         <tr>
                           <td>
@@ -1011,6 +1198,9 @@
                             <select class="c-type" data-idx="${idx}" style="padding:4px 6px; font-size:11.5px;">
                               ${typeOptions.map((o) => `<option value="${o.v}" ${r.condition_type === o.v ? "selected" : ""}>${o.label}</option>`).join("")}
                             </select>
+                          </td>
+                          <td>
+                            <input type="number" step="0.5" class="c-threshold mono" data-idx="${idx}" value="${esc(thVal)}" placeholder="${supportsThreshold ? "默认" : "--"}" ${supportsThreshold ? "" : "disabled"} style="width:68px; padding:4px 6px; font-size:11.5px; ${supportsThreshold ? "" : "opacity:0.4;"}" title="${supportsThreshold ? "留空则继承全局上限，填写数值则覆盖当前行上限 (°)" : "仅太阳角与倾角约束支持行级阈值覆盖"}" />
                           </td>
                           <td>
                             <select class="c-scope" data-idx="${idx}" style="padding:4px 6px; font-size:11.5px;">
@@ -1062,6 +1252,66 @@
                 </div>
               </div>
             </div>
+
+            <!-- High-Fidelity Physical Model & Boundary Refinement Card -->
+            ${(() => {
+              const fid = getFidelitySummary(cfg);
+              return `
+            <div class="card">
+              <div class="card-header">
+                <div class="row-gap">
+                  <span class="card-title">高保真物理模型与边界精化</span>
+                  <span class="pill ${fid.isHighFidelity ? "pill-amber" : "pill-cobalt"} mono">${fid.isHighFidelity ? `已启用 ${fid.activeCount} 项` : "默认 F4 标准口径"}</span>
+                </div>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-xs ${!fid.isHighFidelity ? "btn-primary" : ""}" id="btn-c-fid-standard">恢复标准 F4</button>
+                  <button type="button" class="btn btn-xs ${fid.activeCount >= 5 ? "btn-primary" : ""}" id="btn-c-fid-hifi">一键开启全高保真</button>
+                </div>
+              </div>
+              <div class="card-body" style="display:flex; flex-direction:column; gap:10px;">
+                <div class="row-gap" style="justify-content:space-between; flex-wrap:wrap;">
+                  <div class="row-gap" style="gap:10px;">
+                    <span style="font-size:12px; color:#cbd5e1; font-weight:500;">地影模型 (shadow_model)</span>
+                    <div class="seg-control" id="c-shadow-model-toggle">
+                      <button type="button" class="seg-btn ${fid.shadowModel === "cylindrical" ? "active" : ""}" data-model="cylindrical">圆柱 (默认)</button>
+                      <button type="button" class="seg-btn ${fid.shadowModel === "conical_umbra" ? "active" : ""}" data-model="conical_umbra">锥形本影</button>
+                      <button type="button" class="seg-btn ${fid.shadowModel === "conical_penumbra" ? "active" : ""}" data-model="conical_penumbra">锥形半影</button>
+                    </div>
+                  </div>
+                  <div class="row-gap" style="gap:8px;">
+                    <span style="font-size:12px; color:#94a3b8;">边界二分容差</span>
+                    <div class="input-with-unit" style="width:82px; ${cfg.refine_window_boundaries ? "" : "opacity:0.45;"}">
+                      <input id="inp-c-refine-tol" type="number" step="1" min="0.5" class="input-num" value="${cfg.boundary_refine_tol_s ?? 5.0}" ${cfg.refine_window_boundaries ? "" : "disabled"} />
+                      <span class="input-unit">s</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="switch-grid">
+                  ${[
+                    { key: "refine_window_boundaries", title: "窗口边界二分精化", sub: `±${cfg.boundary_refine_tol_s ?? 5}s 秒级前后沿` },
+                    { key: "use_oblate_earth_shadow", title: "WGS84 扁球地影", sub: "地球扁率 1/298.257" },
+                    { key: "interpolate_shadow_boundaries", title: "地影过零线性插值", sub: "消除离散步长阶梯误差" },
+                    { key: "use_geodetic_station_normal", title: "地面站大地法向", sub: "修正中纬度 ~0.19° 仰角" },
+                    { key: "check_relay_earth_occlusion", title: "中继星地球遮挡", sub: "过滤低轨背侧穿地可见" },
+                  ]
+                    .map(
+                      (sw) => `
+                    <div class="switch-card ${cfg[sw.key] ? "active-hi-fi" : ""}">
+                      <div class="switch-card-info">
+                        <span class="switch-card-title">${sw.title}</span>
+                        <span class="switch-card-sub mono">${cfg[sw.key] ? "已开启" : "关闭"} · ${sw.sub}</span>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" class="c-fid-switch" data-key="${sw.key}" ${cfg[sw.key] ? "checked" : ""}/>
+                        <span class="switch-slider"></span>
+                      </label>
+                    </div>`
+                    )
+                    .join("")}
+                </div>
+              </div>
+            </div>`;
+            })()}
           </div>
 
           <!-- Right: Longitude Strip + Quick Asset Toggles -->
@@ -1131,6 +1381,66 @@
                 </div>
               </div>
             </div>
+
+            <!-- High-Fidelity Physical Model & Boundary Refinement Card -->
+            ${(() => {
+              const fid = getFidelitySummary(cfg);
+              return `
+            <div class="card">
+              <div class="card-header">
+                <div class="row-gap">
+                  <span class="card-title">高保真物理模型与边界精化</span>
+                  <span class="pill ${fid.isHighFidelity ? "pill-amber" : "pill-cobalt"} mono">${fid.isHighFidelity ? `已启用 ${fid.activeCount} 项` : "默认 F4 标准口径"}</span>
+                </div>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-xs ${!fid.isHighFidelity ? "btn-primary" : ""}" id="btn-c-fid-standard">恢复标准 F4</button>
+                  <button type="button" class="btn btn-xs ${fid.activeCount >= 5 ? "btn-primary" : ""}" id="btn-c-fid-hifi">一键开启全高保真</button>
+                </div>
+              </div>
+              <div class="card-body" style="display:flex; flex-direction:column; gap:10px;">
+                <div class="row-gap" style="justify-content:space-between; flex-wrap:wrap;">
+                  <div class="row-gap" style="gap:10px;">
+                    <span style="font-size:12px; color:#cbd5e1; font-weight:500;">地影模型 (shadow_model)</span>
+                    <div class="seg-control" id="c-shadow-model-toggle">
+                      <button type="button" class="seg-btn ${fid.shadowModel === "cylindrical" ? "active" : ""}" data-model="cylindrical">圆柱 (默认)</button>
+                      <button type="button" class="seg-btn ${fid.shadowModel === "conical_umbra" ? "active" : ""}" data-model="conical_umbra">锥形本影</button>
+                      <button type="button" class="seg-btn ${fid.shadowModel === "conical_penumbra" ? "active" : ""}" data-model="conical_penumbra">锥形半影</button>
+                    </div>
+                  </div>
+                  <div class="row-gap" style="gap:8px;">
+                    <span style="font-size:12px; color:#94a3b8;">边界二分容差</span>
+                    <div class="input-with-unit" style="width:82px; ${cfg.refine_window_boundaries ? "" : "opacity:0.45;"}">
+                      <input id="inp-c-refine-tol" type="number" step="1" min="0.5" class="input-num" value="${cfg.boundary_refine_tol_s ?? 5.0}" ${cfg.refine_window_boundaries ? "" : "disabled"} />
+                      <span class="input-unit">s</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="switch-grid">
+                  ${[
+                    { key: "refine_window_boundaries", title: "窗口边界二分精化", sub: `±${cfg.boundary_refine_tol_s ?? 5}s 秒级前后沿` },
+                    { key: "use_oblate_earth_shadow", title: "WGS84 扁球地影", sub: "地球扁率 1/298.257" },
+                    { key: "interpolate_shadow_boundaries", title: "地影过零线性插值", sub: "消除离散步长阶梯误差" },
+                    { key: "use_geodetic_station_normal", title: "地面站大地法向", sub: "修正中纬度 ~0.19° 仰角" },
+                    { key: "check_relay_earth_occlusion", title: "中继星地球遮挡", sub: "过滤低轨背侧穿地可见" },
+                  ]
+                    .map(
+                      (sw) => `
+                    <div class="switch-card ${cfg[sw.key] ? "active-hi-fi" : ""}">
+                      <div class="switch-card-info">
+                        <span class="switch-card-title">${sw.title}</span>
+                        <span class="switch-card-sub mono">${cfg[sw.key] ? "已开启" : "关闭"} · ${sw.sub}</span>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" class="c-fid-switch" data-key="${sw.key}" ${cfg[sw.key] ? "checked" : ""}/>
+                        <span class="switch-slider"></span>
+                      </label>
+                    </div>`
+                    )
+                    .join("")}
+                </div>
+              </div>
+            </div>`;
+            })()}
           </div>
         </div>
       </section>
@@ -1227,7 +1537,17 @@
       })
     );
     stage.querySelectorAll(".c-type").forEach((el) =>
-      el.addEventListener("change", () => (state.config.constraint_rows[Number(el.dataset.idx)].condition_type = el.value))
+      el.addEventListener("change", () => {
+        state.config.constraint_rows[Number(el.dataset.idx)].condition_type = el.value;
+        renderActiveModule();
+      })
+    );
+    stage.querySelectorAll(".c-threshold").forEach((el) =>
+      el.addEventListener("change", () => {
+        const raw = el.value.trim();
+        const n = Number(raw);
+        state.config.constraint_rows[Number(el.dataset.idx)].threshold = raw !== "" && Number.isFinite(n) ? n : null;
+      })
     );
     stage.querySelectorAll(".c-scope").forEach((el) =>
       el.addEventListener("change", () => (state.config.constraint_rows[Number(el.dataset.idx)].asset_scope = el.value))
@@ -1242,6 +1562,32 @@
     stage.querySelectorAll(".g-switch").forEach((el) =>
       el.addEventListener("change", () => {
         state.config[el.dataset.key] = el.checked;
+        renderActiveModule();
+      })
+    );
+    $("btn-c-fid-standard")?.addEventListener("click", () => applyFidelityPreset("standard"));
+    $("btn-c-fid-hifi")?.addEventListener("click", () => applyFidelityPreset("hifi"));
+    $("c-shadow-model-toggle")?.querySelectorAll(".seg-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.config.shadow_model = b.dataset.model;
+        state.diagData = null;
+        updateBadges();
+        renderActiveModule();
+      });
+    });
+    $("inp-c-refine-tol")?.addEventListener("change", (e) => {
+      const v = Number(e.target.value);
+      if (Number.isFinite(v) && v >= 0.5) {
+        state.config.boundary_refine_tol_s = v;
+        updateBadges();
+        renderActiveModule();
+      }
+    });
+    stage.querySelectorAll(".c-fid-switch").forEach((el) =>
+      el.addEventListener("change", () => {
+        state.config[el.dataset.key] = el.checked;
+        state.diagData = null;
+        updateBadges();
         renderActiveModule();
       })
     );
@@ -2082,12 +2428,22 @@
     });
 
     $("btn-preset-f4")?.addEventListener("click", () => {
+      const baseDefaults = state.defaults?.launch_window || {};
       const f4 = state.defaults?.f4_preset?.launch_window;
       if (!f4) return toast("未找到 F4 预设", "warn");
-      state.config = JSON.parse(JSON.stringify(f4));
+      state.config = JSON.parse(JSON.stringify({ ...baseDefaults, ...f4 }));
+      state.diagData = null;
       updateBadges();
       renderActiveModule();
       toast("已恢复 F4 发射窗口默认约束与站星配置", "success");
+    });
+
+    $("badge-fidelity")?.addEventListener("click", () => {
+      if (state.activeModule === "scan") {
+        $("card-fidelity-controls")?.scrollIntoView({ behavior: "smooth", block: "center" });
+      } else {
+        switchModule("constraints");
+      }
     });
 
     $("tz-toggle")?.querySelectorAll(".seg-btn").forEach((b) => {
@@ -2228,8 +2584,9 @@
       state.upstreamRuns = upstream.runs || [];
       state.localArchives = archives.runs || [];
 
-      const f4Cfg = defaults?.f4_preset?.launch_window || defaults?.launch_window;
-      state.config = JSON.parse(JSON.stringify(f4Cfg));
+      const baseDefaults = defaults?.launch_window || {};
+      const f4Cfg = defaults?.f4_preset?.launch_window || baseDefaults;
+      state.config = JSON.parse(JSON.stringify({ ...baseDefaults, ...f4Cfg }));
 
       if (upstream.latest) {
         await selectUpstreamByDir(upstream.latest.dir);
