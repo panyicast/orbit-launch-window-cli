@@ -164,49 +164,18 @@ def _merge_gantt_rows(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
     else:
         step_s = 600.0
 
-    constraint_names: list[str] = []
-    seen_names: set[str] = set()
-    for sample in samples:
-        raw_crs = sample.get("constraint_results") or []
-        if isinstance(raw_crs, str):
-            raw_crs = json.loads(raw_crs) if raw_crs.strip() else []
-        for entry in raw_crs:
-            if not isinstance(entry, dict) or not entry.get("enabled", True):
-                continue
-            cname = str(entry.get("name") or "").strip()
-            if cname and cname not in seen_names:
-                seen_names.add(cname)
-                constraint_names.append(cname)
+    step_delta = timedelta(seconds=step_s)
+    window_label = "发射窗口计算结果"
+    row_order: list[str] = [window_label]
+    # label -> [status, segs, run_start, run_last]
+    row_state: dict[str, list[Any]] = {window_label: ["window", [], None, None]}
 
-    rows: list[dict[str, Any]] = []
-
-    def _collect_segments(label: str, status: str, predicate: Any) -> dict[str, Any]:
-        segs: list[dict[str, Any]] = []
-        run_start = None
-        run_last = None
-        for idx, sample in enumerate(samples):
-            passed = bool(predicate(sample))
-            ep = parsed_epochs[idx]
-            if passed:
-                if run_start is None:
-                    run_start = ep
-                run_last = ep
-            elif run_start is not None and run_last is not None:
-                run_end = run_last + timedelta(seconds=step_s)
-                segs.append(
-                    {
-                        "start_utc": format_utc(run_start),
-                        "end_utc": format_utc(run_end),
-                        "start_bj": run_start.astimezone(BEIJING_TZ).strftime("%m-%d %H:%M"),
-                        "end_bj": run_end.astimezone(BEIJING_TZ).strftime("%m-%d %H:%M"),
-                        "duration_min": round((run_end - run_start).total_seconds() / 60.0, 2),
-                    }
-                )
-                run_start = None
-                run_last = None
+    def _close_seg(state: list[Any]) -> None:
+        run_start = state[2]
+        run_last = state[3]
         if run_start is not None and run_last is not None:
-            run_end = run_last + timedelta(seconds=step_s)
-            segs.append(
+            run_end = run_last + step_delta
+            state[1].append(
                 {
                     "start_utc": format_utc(run_start),
                     "end_utc": format_utc(run_end),
@@ -215,21 +184,46 @@ def _merge_gantt_rows(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "duration_min": round((run_end - run_start).total_seconds() / 60.0, 2),
                 }
             )
-        return {"label": label, "status": status, "segments": segs}
+            state[2] = None
+            state[3] = None
 
-    rows.append(_collect_segments("发射窗口计算结果", "window", lambda s: bool(s.get("ok"))))
-    for cname in constraint_names:
-        def _pred(s: dict[str, Any], target: str = cname) -> bool:
-            raw_crs = s.get("constraint_results") or []
-            if isinstance(raw_crs, str):
-                raw_crs = json.loads(raw_crs) if raw_crs.strip() else []
-            for entry in raw_crs:
-                if isinstance(entry, dict) and str(entry.get("name") or "").strip() == target:
-                    return bool(entry.get("passed"))
-            return False
+    def _step_state(state: list[Any], passed: bool, ep: Any) -> None:
+        if passed:
+            if state[2] is None:
+                state[2] = ep
+            state[3] = ep
+        elif state[2] is not None:
+            _close_seg(state)
 
-        rows.append(_collect_segments(cname, "pass", _pred))
+    for idx, sample in enumerate(samples):
+        ep = parsed_epochs[idx]
+        _step_state(row_state[window_label], bool(sample.get("ok")), ep)
 
+        raw_crs = sample.get("constraint_results") or []
+        if isinstance(raw_crs, str):
+            raw_crs = json.loads(raw_crs) if raw_crs.strip() else []
+
+        sample_passed: dict[str, bool] = {}
+        for entry in raw_crs:
+            if not isinstance(entry, dict):
+                continue
+            cname = str(entry.get("name") or "").strip()
+            if not cname:
+                continue
+            if cname not in sample_passed:
+                sample_passed[cname] = bool(entry.get("passed"))
+            if entry.get("enabled", True) and cname not in row_state:
+                row_order.append(cname)
+                row_state[cname] = ["pass", [], None, None]
+
+        for cname in row_order[1:]:
+            _step_state(row_state[cname], sample_passed.get(cname, False), ep)
+
+    rows: list[dict[str, Any]] = []
+    for label in row_order:
+        state = row_state[label]
+        _close_seg(state)
+        rows.append({"label": label, "status": state[0], "segments": state[1]})
     return rows
 
 

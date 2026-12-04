@@ -563,6 +563,120 @@ def load_orbit_history_rows(path: str | Path) -> list[dict[str, float | str]]:
     return rows
 
 
+def _load_orbit_history_columns(path: str | Path) -> dict[str, Any]:
+    """Fast columnar CSV loader reading only fields required by launch-window analysis."""
+    file_path = Path(path)
+    if not file_path.exists():
+        raise FileNotFoundError(f"Maneuver orbit history not found: {file_path}")
+
+    with file_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle)
+        header = next(reader, None)
+        if not header:
+            raise ValueError(f"Maneuver orbit history is empty: {file_path}")
+        col_idx = {name.strip(): i for i, name in enumerate(header)}
+
+        def _req(name: str) -> int:
+            if name not in col_idx:
+                raise KeyError(name)
+            return col_idx[name]
+
+        i_elapsed = _req("elapsed_time_min")
+        i_lon = _req("subsatellite_longitude_deg")
+        i_lat = _req("subsatellite_latitude_deg")
+        i_alt = _req("subsatellite_altitude_m")
+        i_inc = _req("inclination_deg")
+        i_px = _req("position_x_m")
+        i_py = _req("position_y_m")
+        i_pz = _req("position_z_m")
+        i_vx = _req("velocity_x_m_s")
+        i_vy = _req("velocity_y_m_s")
+        i_vz = _req("velocity_z_m_s")
+        i_phase = col_idx.get("phase")
+        i_tlon = col_idx.get("thrust_longitude_deg")
+        i_tlat = col_idx.get("thrust_latitude_deg")
+
+        elapsed_list: list[float] = []
+        lon_list: list[float] = []
+        lat_list: list[float] = []
+        alt_list: list[float] = []
+        inc_list: list[float] = []
+        state_list: list[tuple[float, float, float, float, float, float]] = []
+        phases: list[str] = []
+        tlon_list: list[float] = []
+        tlat_list: list[float] = []
+        has_thrust_cols = i_tlon is not None and i_tlat is not None
+        nan = float("nan")
+
+        for raw in reader:
+            if not raw:
+                continue
+            elapsed_list.append(float(raw[i_elapsed]))
+            lon_list.append(float(raw[i_lon]))
+            lat_list.append(float(raw[i_lat]))
+            alt_list.append(float(raw[i_alt]))
+            inc_val = raw[i_inc]
+            inc_list.append(nan if inc_val == "" else float(inc_val))
+            state_list.append(
+                (
+                    float(raw[i_px]),
+                    float(raw[i_py]),
+                    float(raw[i_pz]),
+                    float(raw[i_vx]),
+                    float(raw[i_vy]),
+                    float(raw[i_vz]),
+                )
+            )
+            phases.append(str(raw[i_phase]) if i_phase is not None else "")
+            if has_thrust_cols:
+                v_lon = raw[i_tlon]  # type: ignore[index]
+                v_lat = raw[i_tlat]  # type: ignore[index]
+                tlon_list.append(nan if v_lon == "" else float(v_lon))
+                tlat_list.append(nan if v_lat == "" else float(v_lat))
+
+    if not elapsed_list:
+        raise ValueError(f"Maneuver orbit history is empty: {file_path}")
+
+    return {
+        "elapsed_min": np.asarray(elapsed_list, dtype=np.float64),
+        "sub_lon_deg": np.asarray(lon_list, dtype=np.float64),
+        "sub_lat_deg": np.asarray(lat_list, dtype=np.float64),
+        "sub_alt_m": np.asarray(alt_list, dtype=np.float64),
+        "inclinations": np.asarray(inc_list, dtype=np.float64),
+        "inertial_states": np.asarray(state_list, dtype=np.float64),
+        "phases": phases,
+        "thrust_lon_deg": np.asarray(tlon_list, dtype=np.float64) if has_thrust_cols else None,
+        "thrust_lat_deg": np.asarray(tlat_list, dtype=np.float64) if has_thrust_cols else None,
+    }
+
+
+def parse_maneuver_intervals(strategy: dict[str, Any]) -> list[ManeuverInterval]:
+    """Public helper to parse maneuver burn intervals from a maneuver strategy JSON object."""
+    return _maneuver_intervals(strategy)
+
+
+def reference_t0_utc_from_strategy(strategy: dict[str, Any]) -> datetime | None:
+    """Public helper to extract the reference t0 UTC epoch from a maneuver strategy JSON object."""
+    return _reference_t0_utc_from_strategy(strategy)
+
+
+def build_orbit_timeline(
+    orbit_history_csv: str | Path,
+    assets: list[TrackingAsset],
+    *,
+    maneuvers: list[ManeuverInterval] | None = None,
+    reference_t0_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Load an orbit history CSV and precompute the ECEF/tracking/attitude timeline."""
+    columns = _load_orbit_history_columns(orbit_history_csv)
+    return _build_timeline_from_columns(
+        columns,
+        assets,
+        maneuvers=maneuvers,
+        reference_t0_utc=reference_t0_utc,
+    )
+
+
 def compute_launch_windows(
     *,
     orbit_history_csv: str | Path,
@@ -571,14 +685,13 @@ def compute_launch_windows(
     assets: list[TrackingAsset] | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
 ) -> tuple[list[LaunchWindowResult], list[dict[str, Any]]]:
-    rows = load_orbit_history_rows(orbit_history_csv)
     tracking_assets = assets if assets is not None else tracking_assets_from_config(config)
     if not tracking_assets:
         tracking_assets = default_tracking_assets()
     maneuvers = _maneuver_intervals(maneuver_strategy)
     reference_t0_utc = _reference_t0_utc_from_strategy(maneuver_strategy)
-    timeline = _build_timeline(
-        rows,
+    timeline = build_orbit_timeline(
+        orbit_history_csv,
         tracking_assets,
         maneuvers=maneuvers,
         reference_t0_utc=reference_t0_utc,
@@ -591,30 +704,34 @@ def compute_launch_windows(
         raise ValueError("Launch-window end time must be after start time.")
 
     candidate_count = int(math.floor((end_utc - start_utc).total_seconds() / step.total_seconds())) + 1
+    launch_epochs = [start_utc + i * step for i in range(candidate_count)]
+    rocket_delta = timedelta(seconds=config.rocket_flight_time_s)
+    t0_epochs = [ep + rocket_delta for ep in launch_epochs]
+
+    jd_mid = _julian_date(t0_epochs[len(t0_epochs) // 2]) if t0_epochs else 2451545.0
+    plan = prepare_scan_plan(timeline, maneuvers, config, jd_ref=jd_mid)
+
     samples: list[dict[str, Any]] = []
-    launch_utc = start_utc
-    sample_index = 0
-    while launch_utc <= end_utc:
-        sample_index += 1
-        t0_utc = launch_utc + timedelta(seconds=config.rocket_flight_time_s)
-        ok, metrics, failure = _evaluate_candidate(
-            t0_utc,
-            timeline=timeline,
-            maneuvers=maneuvers,
-            config=config,
+    batch_size = 128
+    for batch_start in range(0, candidate_count, batch_size):
+        batch_end = min(batch_start + batch_size, candidate_count)
+        batch_results = evaluate_epochs_batch(
+            t0_epochs[batch_start:batch_end],
+            plan=plan,
         )
-        samples.append(
-            {
-                "launch_utc": format_utc(launch_utc),
-                "t0_utc": format_utc(t0_utc),
-                "ok": ok,
-                "failure": failure,
-                **metrics,
-            }
-        )
+        for offset, (ok, metrics, failure) in enumerate(batch_results):
+            idx = batch_start + offset
+            samples.append(
+                {
+                    "launch_utc": format_utc(launch_epochs[idx]),
+                    "t0_utc": format_utc(t0_epochs[idx]),
+                    "ok": ok,
+                    "failure": failure,
+                    **metrics,
+                }
+            )
         if progress_callback is not None:
-            progress_callback(sample_index, candidate_count)
-        launch_utc += step
+            progress_callback(batch_end, candidate_count)
 
     windows = merge_launch_window_samples(samples, config)
     return windows, samples
@@ -626,8 +743,7 @@ def compute_shadow_intervals_for_launch(
     launch_utc: str | datetime,
     rocket_flight_time_s: float = 2134.4121,
 ) -> list[ShadowInterval]:
-    rows = load_orbit_history_rows(orbit_history_csv)
-    timeline = _build_timeline(rows, [])
+    timeline = build_orbit_timeline(orbit_history_csv, [])
     t0_utc = parse_utc(launch_utc) + timedelta(seconds=float(rocket_flight_time_s))
     elapsed_min: np.ndarray = timeline["elapsed_min"]
     shadow, shadow_margin_m = _shadow_flags_and_margin(t0_utc, timeline)
@@ -682,19 +798,9 @@ def _build_timeline(
     reference_t0_utc: datetime | None = None,
 ) -> dict[str, Any]:
     elapsed_min = np.asarray([float(row["elapsed_time_min"]) for row in rows], dtype=np.float64)
-    positions = np.asarray(
-        [
-            _ecef_from_geodetic(
-                float(row["subsatellite_longitude_deg"]),
-                float(row["subsatellite_latitude_deg"]),
-                float(row["subsatellite_altitude_m"]),
-            )
-            for row in rows
-        ],
-        dtype=np.float64,
-    )
-    radial_unit = _normalize(positions)
-    body_z_unit = -radial_unit
+    sub_lon_deg = np.asarray([float(row["subsatellite_longitude_deg"]) for row in rows], dtype=np.float64)
+    sub_lat_deg = np.asarray([float(row["subsatellite_latitude_deg"]) for row in rows], dtype=np.float64)
+    sub_alt_m = np.asarray([float(row["subsatellite_altitude_m"]) for row in rows], dtype=np.float64)
     phases = [str(row.get("phase", "")) for row in rows]
     inclinations = np.asarray([float(row["inclination_deg"]) for row in rows], dtype=np.float64)
     inertial_states = np.asarray(
@@ -711,14 +817,77 @@ def _build_timeline(
         ],
         dtype=np.float64,
     )
+    has_thrust_cols = any(
+        "thrust_longitude_deg" in row and "thrust_latitude_deg" in row for row in rows[:1]
+    )
+    if has_thrust_cols:
+        nan = float("nan")
+        thrust_lon_deg: np.ndarray | None = np.asarray(
+            [
+                nan if _optional_float(row.get("thrust_longitude_deg")) is None else float(row["thrust_longitude_deg"])
+                for row in rows
+            ],
+            dtype=np.float64,
+        )
+        thrust_lat_deg: np.ndarray | None = np.asarray(
+            [
+                nan if _optional_float(row.get("thrust_latitude_deg")) is None else float(row["thrust_latitude_deg"])
+                for row in rows
+            ],
+            dtype=np.float64,
+        )
+    else:
+        thrust_lon_deg = None
+        thrust_lat_deg = None
+
+    return _build_timeline_from_columns(
+        {
+            "elapsed_min": elapsed_min,
+            "sub_lon_deg": sub_lon_deg,
+            "sub_lat_deg": sub_lat_deg,
+            "sub_alt_m": sub_alt_m,
+            "inclinations": inclinations,
+            "inertial_states": inertial_states,
+            "phases": phases,
+            "thrust_lon_deg": thrust_lon_deg,
+            "thrust_lat_deg": thrust_lat_deg,
+        },
+        assets,
+        maneuvers=maneuvers,
+        reference_t0_utc=reference_t0_utc,
+    )
+
+
+def _build_timeline_from_columns(
+    columns: dict[str, Any],
+    assets: list[TrackingAsset],
+    *,
+    maneuvers: list[ManeuverInterval] | None = None,
+    reference_t0_utc: datetime | None = None,
+) -> dict[str, Any]:
+    elapsed_min: np.ndarray = columns["elapsed_min"]
+    positions = _ecef_from_geodetic_arrays(
+        columns["sub_lon_deg"],
+        columns["sub_lat_deg"],
+        columns["sub_alt_m"],
+    )
+    radial_unit = _normalize(positions)
+    body_z_unit = -radial_unit
+    phases: list[str] = columns["phases"]
+    inclinations: np.ndarray = columns["inclinations"]
+    inertial_states: np.ndarray = columns["inertial_states"]
 
     # Tracking assets are modeled as fixed ECEF points during launch-window analysis.
     # For relay satellites, the configured longitude/latitude/altitude are treated as
     # fixed geodetic coordinates instead of propagating a time-varying orbit.
-    asset_positions = np.asarray(
-        [_ecef_from_geodetic(asset.longitude_deg, asset.latitude_deg, asset.altitude_m) for asset in assets],
-        dtype=np.float64,
-    )
+    if assets:
+        asset_positions = _ecef_from_geodetic_arrays(
+            np.asarray([asset.longitude_deg for asset in assets], dtype=np.float64),
+            np.asarray([asset.latitude_deg for asset in assets], dtype=np.float64),
+            np.asarray([asset.altitude_m for asset in assets], dtype=np.float64),
+        )
+    else:
+        asset_positions = np.empty((0, 3), dtype=np.float64)
     asset_types = [str(asset.asset_type).strip().lower() or "ground" for asset in assets]
     ground_indices = np.asarray([index for index, asset_type in enumerate(asset_types) if asset_type == "ground"], dtype=np.int64)
     relay_indices = np.asarray([index for index, asset_type in enumerate(asset_types) if asset_type == "relay"], dtype=np.int64)
@@ -729,7 +898,11 @@ def _build_timeline(
     relay_los_unit = asset_los_unit[:, relay_indices, :] if relay_indices.size else _empty_los_matrix(len(positions))
     ground_elevation_deg = _ground_elevation_matrix(positions, ground_positions)
     relay_alpha_deg, relay_beta_deg = _relay_target_angles_matrix(positions, relay_positions)
-    saved_thrust_plus_z_ecef, saved_thrust_attitude_mask = _saved_thrust_attitude(rows)
+    saved_thrust_plus_z_ecef, saved_thrust_attitude_mask = _saved_thrust_attitude_arrays(
+        columns.get("thrust_lon_deg"),
+        columns.get("thrust_lat_deg"),
+        len(elapsed_min),
+    )
     reference_thrust_plus_z_ecef, reference_thrust_attitude_mask = _reference_thrust_attitude(
         elapsed_min,
         phases,
@@ -746,10 +919,16 @@ def _build_timeline(
     attitude_active_mask, attitude_thrust_eci = _precompute_attitude_thrust(
         elapsed_min, phases, inertial_states, maneuvers or []
     )
+    positions_norm2_minus_r2 = np.sum(positions * positions, axis=1) - (EARTH_RADIUS_M * EARTH_RADIUS_M)
+    dt_min = np.diff(elapsed_min) if elapsed_min.size > 1 else np.empty((0,), dtype=np.float64)
+    cum_dt_min = np.concatenate(([0.0], np.cumsum(dt_min))) if elapsed_min.size > 0 else np.empty((0,), dtype=np.float64)
 
     return {
         "elapsed_min": elapsed_min,
+        "dt_min": dt_min,
+        "cum_dt_min": cum_dt_min,
         "positions": positions,
+        "positions_norm2_minus_r2": positions_norm2_minus_r2,
         "body_z_unit": body_z_unit,
         "phases": phases,
         "inclinations": inclinations,
@@ -769,6 +948,644 @@ def _build_timeline(
         "attitude_active_mask": attitude_active_mask,
         "attitude_thrust_eci": attitude_thrust_eci,
     }
+
+
+@dataclass(frozen=True)
+class _PreparedInterval:
+    indices: np.ndarray
+    dt_slice: np.ndarray
+
+
+@dataclass(frozen=True)
+class _PreparedConstraintRow:
+    enabled: bool
+    name: str
+    label: str
+    condition_type: str
+    indices: np.ndarray
+    dt_slice: np.ndarray
+    theta_s_local_indices: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class PreparedScanPlan:
+    timeline: dict[str, Any]
+    maneuvers: list[ManeuverInterval]
+    config: LaunchWindowConfig
+    n_points: int
+    d_nodes: np.ndarray
+    positions_basis: np.ndarray
+    positions_norm2_minus_r2: np.ndarray
+    cum_dt: np.ndarray
+    first_orbit_interval: _PreparedInterval
+    no_shadow_metric_intervals: list[_PreparedInterval]
+    sep_indices: np.ndarray
+    sep_times: np.ndarray
+    needs_burn_sun_angle: bool
+    needs_ground_coverage: bool
+    needs_relay_coverage: bool
+    uses_legacy_checks: bool
+    cos_ground_theta_st: float
+    cos_relay_theta_st: float
+    ground_station_bases: list[tuple[np.ndarray, np.ndarray]]
+    relay_satellite_bases: list[tuple[np.ndarray, np.ndarray]]
+    theta_s_use_ecef: bool
+    theta_s_union_indices: np.ndarray
+    theta_s_active_local: np.ndarray
+    theta_s_active_basis: np.ndarray
+    theta_s_default_cos: float
+    burn_theta_s_entries: list[tuple[int, np.ndarray]]
+    remote_track_indices: list[np.ndarray]
+    inclination_deg: float
+    table_rows: list[_PreparedConstraintRow]
+    check_meta: list[tuple[bool, str, str]]
+
+
+def _build_sun_chebyshev_basis(
+    elapsed_min: np.ndarray,
+    jd_ref: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute Chebyshev interpolation matrix for sun ECI and GMST delta trig arrays."""
+    n_pts = int(elapsed_min.size)
+    if n_pts == 0:
+        empty1 = np.empty((0,), dtype=np.float64)
+        return empty1, np.empty((0, 0), dtype=np.float64), empty1, empty1
+
+    d = elapsed_min / 1440.0
+    d_min = float(np.min(d))
+    d_max = float(np.max(d))
+    d_span = d_max - d_min
+    if d_span <= 1e-12:
+        d_nodes = np.asarray([d_min], dtype=np.float64)
+        interp_l = np.ones((n_pts, 1), dtype=np.float64)
+    else:
+        num_nodes = max(5, min(15, int(math.ceil(d_span / 5.0)) + 3))
+        k = np.arange(num_nodes, dtype=np.float64)
+        theta = (2.0 * k + 1.0) * math.pi / (2.0 * num_nodes)
+        x_nodes = np.cos(theta)
+        d_nodes = 0.5 * (d_min + d_max) + 0.5 * d_span * x_nodes
+        xi = np.clip(2.0 * (d - d_min) / d_span - 1.0, -1.0, 1.0)
+        t_mat = np.empty((n_pts, num_nodes), dtype=np.float64)
+        t_mat[:, 0] = 1.0
+        if num_nodes > 1:
+            t_mat[:, 1] = xi
+            for j in range(2, num_nodes):
+                t_mat[:, j] = 2.0 * xi * t_mat[:, j - 1] - t_mat[:, j - 2]
+        j_idx = np.arange(num_nodes, dtype=np.float64)[:, np.newaxis]
+        dct_mat = np.cos(j_idx * theta[np.newaxis, :]) * (2.0 / num_nodes)
+        dct_mat[0, :] *= 0.5
+        interp_l = t_mat @ dct_mat
+
+    t_ref = (jd_ref - 2451545.0) / 36525.0
+    dt_c = d / 36525.0
+    delta_gmst_deg = (
+        360.98564736629 * d
+        + 0.000387933 * (2.0 * t_ref * dt_c + dt_c * dt_c)
+        - (3.0 * t_ref * t_ref * dt_c + 3.0 * t_ref * dt_c * dt_c + dt_c * dt_c * dt_c) / 38710000.0
+    )
+    delta_gmst_rad = np.deg2rad(delta_gmst_deg)
+    return d_nodes, interp_l, np.cos(delta_gmst_rad), np.sin(delta_gmst_rad)
+
+
+def _pack_ecef_basis(
+    vectors_ecef: np.ndarray,
+    interp_l: np.ndarray,
+    cos_dg: np.ndarray,
+    sin_dg: np.ndarray,
+    indices: np.ndarray | None = None,
+) -> np.ndarray:
+    num_nodes = interp_l.shape[1]
+    if len(vectors_ecef) == 0 or num_nodes == 0:
+        return np.empty((len(vectors_ecef), 3 * num_nodes), dtype=np.float64)
+    c_dg = cos_dg if indices is None else cos_dg[indices]
+    s_dg = sin_dg if indices is None else sin_dg[indices]
+    l_sub = interp_l if indices is None else interp_l[indices]
+    ux = vectors_ecef[:, 0]
+    uy = vectors_ecef[:, 1]
+    uz = vectors_ecef[:, 2]
+    rot = np.column_stack((c_dg * ux - s_dg * uy, s_dg * ux + c_dg * uy, uz))
+    return np.ascontiguousarray(
+        (l_sub[:, :, np.newaxis] * rot[:, np.newaxis, :]).reshape(len(vectors_ecef), 3 * num_nodes)
+    )
+
+
+def _pack_eci_basis(
+    vectors_eci: np.ndarray,
+    interp_l: np.ndarray,
+    indices: np.ndarray,
+) -> np.ndarray:
+    num_nodes = interp_l.shape[1]
+    if len(vectors_eci) == 0 or num_nodes == 0:
+        return np.empty((len(vectors_eci), 3 * num_nodes), dtype=np.float64)
+    l_sub = interp_l[indices]
+    return np.ascontiguousarray(
+        (l_sub[:, :, np.newaxis] * vectors_eci[:, np.newaxis, :]).reshape(len(vectors_eci), 3 * num_nodes)
+    )
+
+
+def _batch_sun_coeffs(jd0_array: np.ndarray, d_nodes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    batch_size = int(jd0_array.size)
+    num_nodes = int(d_nodes.size)
+    if batch_size == 0 or num_nodes == 0:
+        empty = np.empty((3 * num_nodes, batch_size), dtype=np.float64)
+        return empty, empty
+
+    jd_grid = jd0_array[:, np.newaxis] + d_nodes[np.newaxis, :]
+    n = jd_grid - 2451545.0
+    mean_longitude = np.deg2rad((280.460 + 0.9856474 * n) % 360.0)
+    mean_anomaly = np.deg2rad((357.528 + 0.9856003 * n) % 360.0)
+    ecliptic_longitude = (
+        mean_longitude
+        + math.radians(1.915) * np.sin(mean_anomaly)
+        + math.radians(0.020) * np.sin(2.0 * mean_anomaly)
+    )
+    obliquity = np.deg2rad(23.439 - 0.0000004 * n)
+    sin_ecl = np.sin(ecliptic_longitude)
+    sx = np.cos(ecliptic_longitude)
+    sy = np.cos(obliquity) * sin_ecl
+    sz = np.sin(obliquity) * sin_ecl
+    norm = np.maximum(np.sqrt(sx * sx + sy * sy + sz * sz), 1e-12)
+    sx = sx / norm
+    sy = sy / norm
+    sz = sz / norm
+
+    sun_eci = np.stack((sx, sy, sz), axis=2)
+    c_eci = np.ascontiguousarray(sun_eci.reshape(batch_size, 3 * num_nodes).T)
+
+    n0 = jd0_array - 2451545.0
+    t0 = n0 / 36525.0
+    gmst0 = np.deg2rad(
+        (
+            280.46061837
+            + 360.98564736629 * n0
+            + 0.000387933 * t0 * t0
+            - (t0 * t0 * t0) / 38710000.0
+        )
+        % 360.0
+    )
+    cos_g0 = np.cos(gmst0)[:, np.newaxis]
+    sin_g0 = np.sin(gmst0)[:, np.newaxis]
+    sun_rot = np.stack((cos_g0 * sx + sin_g0 * sy, -sin_g0 * sx + cos_g0 * sy, sz), axis=2)
+    c_ecef = np.ascontiguousarray(sun_rot.reshape(batch_size, 3 * num_nodes).T)
+    return c_ecef, c_eci
+
+
+def _prepared_interval(elapsed_min: np.ndarray, start_min: float, end_min: float) -> _PreparedInterval:
+    indices = np.flatnonzero((elapsed_min >= start_min) & (elapsed_min <= end_min))
+    dt_slice = np.diff(elapsed_min[indices]) if indices.size > 1 else np.empty((0,), dtype=np.float64)
+    return _PreparedInterval(indices=indices, dt_slice=dt_slice)
+
+
+def _cos_upper_threshold(max_angle_deg: float) -> float:
+    if max_angle_deg >= 180.0:
+        return -1.0
+    if max_angle_deg <= 0.0:
+        return 1.0
+    return math.cos(math.radians(max_angle_deg))
+
+
+def prepare_scan_plan(
+    timeline: dict[str, Any],
+    maneuvers: list[ManeuverInterval],
+    config: LaunchWindowConfig,
+    *,
+    jd_ref: float | None = None,
+    force_burn_sun_angle: bool = False,
+) -> PreparedScanPlan:
+    """Precompile static masks, time slices, and Chebyshev sun bases for fast batched scanning."""
+    elapsed_min: np.ndarray = timeline["elapsed_min"]
+    n_pts = int(elapsed_min.size)
+    if jd_ref is None:
+        jd_ref = _julian_date(parse_utc(config.start_utc))
+
+    d_nodes, interp_l, cos_dg, sin_dg = _build_sun_chebyshev_basis(elapsed_min, jd_ref)
+    positions: np.ndarray = timeline["positions"]
+    positions_basis = _pack_ecef_basis(positions, interp_l, cos_dg, sin_dg)
+    positions_norm2_minus_r2 = timeline.get("positions_norm2_minus_r2")
+    if positions_norm2_minus_r2 is None:
+        positions_norm2_minus_r2 = np.sum(positions * positions, axis=1) - (EARTH_RADIUS_M * EARTH_RADIUS_M)
+    cum_dt = timeline.get("cum_dt_min")
+    if cum_dt is None:
+        dt_min = np.diff(elapsed_min) if n_pts > 1 else np.empty((0,), dtype=np.float64)
+        cum_dt = np.concatenate(([0.0], np.cumsum(dt_min))) if n_pts > 0 else np.empty((0,), dtype=np.float64)
+
+    enabled_table_types, uses_legacy_checks = _candidate_constraint_plan(config)
+    needs_burn_sun_angle = (
+        force_burn_sun_angle
+        or CONSTRAINT_TYPE_THETA_S in enabled_table_types
+        or (uses_legacy_checks and config.require_burn_sun_angle)
+    )
+    needs_tracking_coverage = uses_legacy_checks and (config.require_tracking_arc or config.require_remote_tracking)
+    needs_ground_coverage = (
+        CONSTRAINT_TYPE_GROUND_VISIBLE in enabled_table_types
+        or CONSTRAINT_TYPE_GROUND_OR_RELAY_VISIBLE in enabled_table_types
+        or needs_tracking_coverage
+    )
+    needs_relay_coverage = (
+        CONSTRAINT_TYPE_RELAY_VISIBLE in enabled_table_types
+        or CONSTRAINT_TYPE_GROUND_OR_RELAY_VISIBLE in enabled_table_types
+        or needs_tracking_coverage
+    )
+
+    cos_ground_theta_st = _cos_upper_threshold(config.ground_station_max_theta_st_deg)
+    cos_relay_theta_st = _cos_upper_threshold(config.relay_max_theta_st_deg)
+
+    ground_station_bases: list[tuple[np.ndarray, np.ndarray]] = []
+    if needs_ground_coverage:
+        ground_elev: np.ndarray = timeline["ground_elevation_deg"]
+        ground_los: np.ndarray = timeline["ground_los_unit"]
+        for col in range(ground_elev.shape[1]):
+            valid_idx = np.flatnonzero(ground_elev[:, col] >= config.ground_station_min_elevation_deg)
+            if valid_idx.size > 0:
+                basis = _pack_ecef_basis(-ground_los[valid_idx, col, :], interp_l, cos_dg, sin_dg, valid_idx)
+                ground_station_bases.append((valid_idx, basis))
+
+    relay_satellite_bases: list[tuple[np.ndarray, np.ndarray]] = []
+    if needs_relay_coverage:
+        relay_alpha: np.ndarray = timeline["relay_alpha_deg"]
+        relay_beta: np.ndarray = timeline["relay_beta_deg"]
+        relay_los: np.ndarray = timeline["relay_los_unit"]
+        for col in range(relay_alpha.shape[1]):
+            valid_idx = np.flatnonzero(
+                (np.abs(relay_alpha[:, col]) <= config.relay_alpha_abs_max_deg)
+                & (np.abs(relay_beta[:, col]) <= config.relay_beta_abs_max_deg)
+            )
+            if valid_idx.size > 0:
+                basis = _pack_ecef_basis(-relay_los[valid_idx, col, :], interp_l, cos_dg, sin_dg, valid_idx)
+                relay_satellite_bases.append((valid_idx, basis))
+
+    constraint_time_parameters = _constraint_time_parameters(maneuvers)
+    first_orbit_interval = _prepared_interval(elapsed_min, 0.0, config.first_orbit_end_min)
+
+    no_shadow_row_spans: list[tuple[float, float]] = []
+    raw_table_rows: list[tuple[bool, str, str, str, np.ndarray, np.ndarray]] = []
+    for index, row in enumerate(config.constraint_rows):
+        enabled = bool(row.get("enabled", True))
+        name = str(row.get("name", f"constraint_{index + 1}")) or f"constraint_{index + 1}"
+        label = _constraint_row_chart_label(row, name)
+        ctype = str(row.get("condition_type", "")).strip()
+        if not enabled:
+            raw_table_rows.append((False, name, label, ctype, np.empty((0,), dtype=np.int64), np.empty((0,), dtype=np.float64)))
+            continue
+        try:
+            start_min = _resolve_constraint_time_value(row.get("start_min", 0.0), constraint_time_parameters)
+            end_min = _resolve_constraint_time_value(row.get("end_min", start_min), constraint_time_parameters)
+        except ValueError as exc:
+            raise ValueError(f"Invalid time expression in constraint {name!r}: {exc}") from exc
+        if end_min < start_min:
+            start_min, end_min = end_min, start_min
+        if ctype == CONSTRAINT_TYPE_NO_SHADOW:
+            no_shadow_row_spans.append((start_min, end_min))
+        if ctype in _SUPPORTED_TABLE_CONSTRAINT_TYPES:
+            iv = _prepared_interval(elapsed_min, start_min, end_min)
+            raw_table_rows.append((True, name, label, ctype, iv.indices, iv.dt_slice))
+
+    if no_shadow_row_spans:
+        no_shadow_row_spans.sort()
+        merged_spans: list[tuple[float, float]] = []
+        for s_m, e_m in no_shadow_row_spans:
+            if not merged_spans or s_m > merged_spans[-1][1]:
+                merged_spans.append((s_m, e_m))
+            else:
+                merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], e_m))
+        no_shadow_metric_intervals = [_prepared_interval(elapsed_min, s_m, e_m) for s_m, e_m in merged_spans]
+    else:
+        no_shadow_metric_intervals = [_prepared_interval(elapsed_min, config.no_shadow_start_min, config.no_shadow_end_min)]
+
+    sep_indices = np.flatnonzero(elapsed_min >= 0.0)
+    sep_times = elapsed_min[sep_indices]
+
+    # Collect union of timeline indices where theta_s is ever evaluated
+    theta_s_index_chunks: list[np.ndarray] = []
+    raw_burn_indices: list[tuple[int, np.ndarray]] = []
+    if needs_burn_sun_angle:
+        for mv in maneuvers:
+            mv_idx = np.flatnonzero((elapsed_min >= mv.start_min) & (elapsed_min <= mv.end_min))
+            raw_burn_indices.append((mv.maneuver_index, mv_idx))
+            if mv_idx.size > 0:
+                theta_s_index_chunks.append(mv_idx)
+        for enabled, _name, _label, ctype, row_idx, _dt in raw_table_rows:
+            if enabled and ctype == CONSTRAINT_TYPE_THETA_S and row_idx.size > 0:
+                theta_s_index_chunks.append(row_idx)
+
+    if theta_s_index_chunks:
+        theta_s_union_indices = np.unique(np.concatenate(theta_s_index_chunks))
+    else:
+        theta_s_union_indices = np.empty((0,), dtype=np.int64)
+
+    burn_theta_s_entries: list[tuple[int, np.ndarray]] = []
+    for mv_num, mv_idx in raw_burn_indices:
+        local_idx = np.searchsorted(theta_s_union_indices, mv_idx) if mv_idx.size > 0 else np.empty((0,), dtype=np.int64)
+        burn_theta_s_entries.append((mv_num, local_idx))
+
+    table_rows: list[_PreparedConstraintRow] = []
+    for enabled, name, label, ctype, row_idx, dt_slice in raw_table_rows:
+        local_idx = None
+        if enabled and ctype == CONSTRAINT_TYPE_THETA_S and row_idx.size > 0 and theta_s_union_indices.size > 0:
+            local_idx = np.searchsorted(theta_s_union_indices, row_idx)
+        table_rows.append(
+            _PreparedConstraintRow(
+                enabled=enabled,
+                name=name,
+                label=label,
+                condition_type=ctype,
+                indices=row_idx,
+                dt_slice=dt_slice,
+                theta_s_local_indices=local_idx,
+            )
+        )
+
+    # Precompute attitude basis strictly on theta_s_union_indices
+    reference_plus_z: np.ndarray | None = timeline.get("thrust_plus_z_ecef")
+    reference_mask: np.ndarray | None = timeline.get("thrust_attitude_mask")
+    use_ecef_attitude = bool(
+        reference_plus_z is not None and reference_mask is not None and bool(reference_mask.any())
+    )
+    sign_axis = 1.0 if config.burn_sun_axis == BURN_SUN_AXIS_PLUS_Z else -1.0
+    theta_s_default_cos = -1.0 * sign_axis
+    if theta_s_union_indices.size > 0:
+        if use_ecef_attitude:
+            assert reference_plus_z is not None and reference_mask is not None
+            active_flags = reference_mask[theta_s_union_indices]
+            theta_s_active_local = np.flatnonzero(active_flags)
+            active_global = theta_s_union_indices[theta_s_active_local]
+            if active_global.size > 0:
+                vecs = _normalize(reference_plus_z[active_global]) * sign_axis
+                theta_s_active_basis = _pack_ecef_basis(vecs, interp_l, cos_dg, sin_dg, active_global)
+            else:
+                theta_s_active_basis = np.empty((0, 3 * interp_l.shape[1]), dtype=np.float64)
+        else:
+            att_mask: np.ndarray | None = timeline.get("attitude_active_mask")
+            att_eci: np.ndarray | None = timeline.get("attitude_thrust_eci")
+            if att_mask is not None and att_eci is not None and bool(att_mask.any()):
+                active_flags = att_mask[theta_s_union_indices]
+                theta_s_active_local = np.flatnonzero(active_flags)
+                active_global = theta_s_union_indices[theta_s_active_local]
+                if active_global.size > 0:
+                    vecs = _normalize(att_eci[active_global]) * sign_axis
+                    theta_s_active_basis = _pack_eci_basis(vecs, interp_l, active_global)
+                else:
+                    theta_s_active_basis = np.empty((0, 3 * interp_l.shape[1]), dtype=np.float64)
+            else:
+                theta_s_active_local = np.empty((0,), dtype=np.int64)
+                theta_s_active_basis = np.empty((0, 3 * interp_l.shape[1]), dtype=np.float64)
+    else:
+        theta_s_active_local = np.empty((0,), dtype=np.int64)
+        theta_s_active_basis = np.empty((0, 3 * interp_l.shape[1]), dtype=np.float64)
+
+    remote_track_indices: list[np.ndarray] = []
+    if uses_legacy_checks and config.require_remote_tracking:
+        for mv in maneuvers:
+            r_idx = np.flatnonzero(
+                (elapsed_min >= mv.start_min - config.remote_track_pre_min)
+                & (elapsed_min <= mv.end_min + config.remote_track_post_min)
+            )
+            if r_idx.size > 0:
+                remote_track_indices.append(r_idx)
+
+    inclinations: np.ndarray = timeline["inclinations"]
+    inclination_deg = float(np.nanmax(inclinations)) if inclinations.size else 0.0
+
+    if table_rows:
+        check_meta = [(r.enabled, r.name, r.label) for r in table_rows]
+    else:
+        check_meta = [
+            (config.require_first_orbit_shadow, "first_orbit_shadow", "第一圈地影"),
+            (config.require_no_shadow_period, "no_shadow_period", "无地影时段"),
+            (config.require_tracking_arc, "tracking_arc", "测控连续弧段"),
+            (config.require_remote_tracking, "remote_tracking", "远距离测控"),
+            (config.require_separation_shadow, "separation_shadow", "分离地影"),
+            (config.require_burn_sun_angle, "burn_sun_angle", "点火太阳角"),
+            (config.require_inclination_limit, "inclination", "倾角限制"),
+        ]
+
+    return PreparedScanPlan(
+        timeline=timeline,
+        maneuvers=maneuvers,
+        config=config,
+        n_points=n_pts,
+        d_nodes=d_nodes,
+        positions_basis=positions_basis,
+        positions_norm2_minus_r2=positions_norm2_minus_r2,
+        cum_dt=cum_dt,
+        first_orbit_interval=first_orbit_interval,
+        no_shadow_metric_intervals=no_shadow_metric_intervals,
+        sep_indices=sep_indices,
+        sep_times=sep_times,
+        needs_burn_sun_angle=needs_burn_sun_angle,
+        needs_ground_coverage=needs_ground_coverage,
+        needs_relay_coverage=needs_relay_coverage,
+        uses_legacy_checks=uses_legacy_checks,
+        cos_ground_theta_st=cos_ground_theta_st,
+        cos_relay_theta_st=cos_relay_theta_st,
+        ground_station_bases=ground_station_bases,
+        relay_satellite_bases=relay_satellite_bases,
+        theta_s_use_ecef=use_ecef_attitude,
+        theta_s_union_indices=theta_s_union_indices,
+        theta_s_active_local=theta_s_active_local,
+        theta_s_active_basis=theta_s_active_basis,
+        theta_s_default_cos=theta_s_default_cos,
+        burn_theta_s_entries=burn_theta_s_entries,
+        remote_track_indices=remote_track_indices,
+        inclination_deg=inclination_deg,
+        table_rows=table_rows,
+        check_meta=check_meta,
+    )
+
+
+def _longest_true_duration_from_intervals(iv: np.ndarray, cum_dt: np.ndarray) -> float:
+    n_iv = int(iv.size)
+    if n_iv == 0 or not bool(iv.any()):
+        return 0.0
+    changes = np.flatnonzero(iv[1:] != iv[:-1]) + 1
+    first_true = bool(iv[0])
+    last_true = bool(iv[-1])
+    if first_true:
+        starts = np.concatenate(([0], changes[1::2]))
+        ends = np.concatenate((changes[0::2], [n_iv])) if last_true else changes[0::2]
+    else:
+        starts = changes[0::2]
+        ends = np.concatenate((changes[1::2], [n_iv])) if last_true else changes[1::2]
+    return float(np.max(cum_dt[ends] - cum_dt[starts]))
+
+
+def _longest_true_duration_batch(flags_2d: np.ndarray, cum_dt: np.ndarray) -> np.ndarray:
+    batch_size = flags_2d.shape[1]
+    out = np.zeros(batch_size, dtype=np.float64)
+    if flags_2d.shape[0] <= 1:
+        return out
+    intervals_2d = flags_2d[:-1] & flags_2d[1:]
+    has_any = np.any(intervals_2d, axis=0)
+    for b in np.flatnonzero(has_any):
+        out[b] = _longest_true_duration_from_intervals(intervals_2d[:, b], cum_dt)
+    return out
+
+
+def _batch_interval_duration(shadow_2d: np.ndarray, iv: _PreparedInterval) -> np.ndarray:
+    batch_size = shadow_2d.shape[1]
+    if iv.indices.size <= 1:
+        return np.zeros(batch_size, dtype=np.float64)
+    sh_sub = shadow_2d[iv.indices]
+    seg_active = sh_sub[:-1] | sh_sub[1:]
+    return iv.dt_slice @ seg_active.astype(np.float64)
+
+
+def evaluate_epochs_batch(
+    t0_epochs: list[datetime],
+    *,
+    plan: PreparedScanPlan,
+    include_burn_thetas: bool = False,
+) -> list[tuple[bool, dict[str, Any], str]]:
+    """Evaluate a batch of candidate t0 UTC epochs using the precompiled scan plan."""
+    batch_size = len(t0_epochs)
+    if batch_size == 0:
+        return []
+
+    jd0_array = np.asarray([_julian_date(ep) for ep in t0_epochs], dtype=np.float64)
+    c_ecef, c_eci = _batch_sun_coeffs(jd0_array, plan.d_nodes)
+    n_pts = plan.n_points
+    config = plan.config
+
+    # 1. Shadow flags for all N points x B candidates
+    proj = plan.positions_basis @ c_ecef
+    shadow = (proj < 0.0) & (plan.positions_norm2_minus_r2[:, np.newaxis] <= proj * proj)
+
+    first_orbit_shadow = _batch_interval_duration(shadow, plan.first_orbit_interval)
+    longest_shadow = _longest_true_duration_batch(shadow, plan.cum_dt)
+
+    no_shadow_period_shadow = np.zeros(batch_size, dtype=np.float64)
+    for iv in plan.no_shadow_metric_intervals:
+        no_shadow_period_shadow += _batch_interval_duration(shadow, iv)
+
+    sep_shadow = np.zeros(batch_size, dtype=np.float64)
+    if plan.sep_indices.size > 0:
+        sh_sep_0 = shadow[plan.sep_indices[0]]
+        for b in np.flatnonzero(sh_sep_0):
+            vals = shadow[plan.sep_indices, b]
+            false_idx = np.flatnonzero(~vals)
+            end_i = int(false_idx[0]) if false_idx.size else plan.sep_times.size - 1
+            sep_shadow[b] = float(plan.sep_times[end_i] - plan.sep_times[0])
+
+    # 2. Ground & relay visibility coverage (cosine threshold, zero arccos)
+    ground_covered = np.zeros((n_pts, batch_size), dtype=bool)
+    if plan.needs_ground_coverage:
+        cos_g = plan.cos_ground_theta_st
+        for valid_idx, basis in plan.ground_station_bases:
+            if cos_g <= -1.0:
+                ground_covered[valid_idx] = True
+            else:
+                ground_covered[valid_idx] |= (basis @ c_ecef) >= cos_g
+
+    relay_covered = np.zeros((n_pts, batch_size), dtype=bool)
+    if plan.needs_relay_coverage:
+        cos_r = plan.cos_relay_theta_st
+        for valid_idx, basis in plan.relay_satellite_bases:
+            if cos_r <= -1.0:
+                relay_covered[valid_idx] = True
+            else:
+                relay_covered[valid_idx] |= (basis @ c_ecef) >= cos_r
+
+    covered = ground_covered | relay_covered
+    if plan.needs_ground_coverage or plan.needs_relay_coverage:
+        max_tracking_gap = _longest_true_duration_batch(~covered, plan.cum_dt)
+    else:
+        max_tracking_gap = np.zeros(batch_size, dtype=np.float64)
+
+    # 3. Burn sun angle theta_s strictly on union of burn & theta_s constraint indices
+    min_burn_sun_margin = np.full(batch_size, float("inf"), dtype=np.float64)
+    theta_s_union_deg: np.ndarray | None = None
+    per_burn_max_theta: list[tuple[int, np.ndarray]] = []
+    if plan.needs_burn_sun_angle and plan.theta_s_union_indices.size > 0:
+        cos_s = np.full(
+            (plan.theta_s_union_indices.size, batch_size),
+            plan.theta_s_default_cos,
+            dtype=np.float64,
+        )
+        if plan.theta_s_active_local.size > 0:
+            c_mat = c_ecef if plan.theta_s_use_ecef else c_eci
+            cos_s[plan.theta_s_active_local] = plan.theta_s_active_basis @ c_mat
+        theta_s_union_deg = np.degrees(np.arccos(np.clip(cos_s, -1.0, 1.0)))
+
+        burn_margins: list[np.ndarray] = []
+        for mv_num, local_idx in plan.burn_theta_s_entries:
+            if local_idx.size > 0:
+                max_th = np.nanmax(theta_s_union_deg[local_idx], axis=0)
+                burn_margins.append(config.burn_sun_angle_max_deg - max_th)
+                if include_burn_thetas:
+                    per_burn_max_theta.append((mv_num, max_th))
+            elif include_burn_thetas:
+                per_burn_max_theta.append((mv_num, np.zeros(batch_size, dtype=np.float64)))
+        if burn_margins:
+            min_burn_sun_margin = np.min(np.vstack(burn_margins), axis=0)
+
+    # 4. Evaluate constraints across batch
+    n_checks = len(plan.check_meta)
+    checks_passed = np.ones((n_checks, batch_size), dtype=bool)
+    if plan.table_rows:
+        for ci, row in enumerate(plan.table_rows):
+            if not row.enabled:
+                continue
+            ctype = row.condition_type
+            if ctype == CONSTRAINT_TYPE_NO_SHADOW:
+                if row.indices.size > 1:
+                    dur = row.dt_slice @ (shadow[row.indices][:-1] | shadow[row.indices][1:]).astype(np.float64)
+                    checks_passed[ci] = dur <= 1e-9
+            elif row.indices.size == 0:
+                continue
+            elif ctype == CONSTRAINT_TYPE_THETA_S:
+                if theta_s_union_deg is not None and row.theta_s_local_indices is not None and row.theta_s_local_indices.size > 0:
+                    checks_passed[ci] = np.nanmax(theta_s_union_deg[row.theta_s_local_indices], axis=0) <= config.burn_sun_angle_max_deg
+            elif ctype == CONSTRAINT_TYPE_GROUND_VISIBLE:
+                checks_passed[ci] = np.all(ground_covered[row.indices], axis=0)
+            elif ctype == CONSTRAINT_TYPE_RELAY_VISIBLE:
+                checks_passed[ci] = np.all(relay_covered[row.indices], axis=0)
+            elif ctype == CONSTRAINT_TYPE_GROUND_OR_RELAY_VISIBLE:
+                checks_passed[ci] = np.all(covered[row.indices], axis=0)
+    else:
+        checks_passed[0] = first_orbit_shadow <= config.first_orbit_max_shadow_min
+        checks_passed[1] = no_shadow_period_shadow <= 1e-9
+        if config.require_tracking_arc:
+            longest_cov = _longest_true_duration_batch(covered, plan.cum_dt)
+            checks_passed[2] = (longest_cov + 1e-9) >= config.tracking_min_duration_min
+        if config.require_remote_tracking and plan.remote_track_indices:
+            rem_ok = np.ones(batch_size, dtype=bool)
+            for r_idx in plan.remote_track_indices:
+                rem_ok &= np.all(covered[r_idx], axis=0)
+            checks_passed[3] = rem_ok
+        checks_passed[4] = sep_shadow <= config.separation_shadow_max_min
+        checks_passed[5] = min_burn_sun_margin >= 0.0
+        checks_passed[6] = plan.inclination_deg <= config.inclination_max_deg
+
+    # 5. Materialize per-candidate results
+    results: list[tuple[bool, dict[str, Any], str]] = []
+    check_meta = plan.check_meta
+    inc_val = plan.inclination_deg
+    for b in range(batch_size):
+        cr_list: list[dict[str, Any]] = []
+        first_fail = ""
+        all_ok = True
+        for ci, (en, cname, clabel) in enumerate(check_meta):
+            p_flag = bool(checks_passed[ci, b])
+            cr_list.append({"name": clabel, "passed": p_flag, "enabled": en})
+            if all_ok and en and not p_flag:
+                all_ok = False
+                first_fail = cname
+        metrics: dict[str, Any] = {
+            "first_orbit_shadow_min": float(first_orbit_shadow[b]),
+            "no_shadow_period_shadow_min": float(no_shadow_period_shadow[b]),
+            "separation_shadow_min": float(sep_shadow[b]),
+            "min_burn_sun_margin_deg": float(min_burn_sun_margin[b]),
+            "max_tracking_gap_min": float(max_tracking_gap[b]),
+            "inclination_deg": inc_val,
+            "longest_shadow_min": float(longest_shadow[b]),
+            "constraint_results": cr_list,
+        }
+        if include_burn_thetas:
+            metrics["burn_max_theta"] = {
+                f"T{mv_num}": round(float(arr[b]), 2) for mv_num, arr in per_burn_max_theta
+            }
+        results.append((all_ok, metrics, first_fail))
+    return results
 
 
 def _candidate_constraint_plan(config: LaunchWindowConfig) -> tuple[set[str], bool]:
@@ -1293,6 +2110,27 @@ def _reference_thrust_attitude(
     return plus_z, mask
 
 
+def _saved_thrust_attitude_arrays(
+    thrust_lon_deg: np.ndarray | None,
+    thrust_lat_deg: np.ndarray | None,
+    length: int,
+) -> tuple[np.ndarray | None, np.ndarray]:
+    mask = np.zeros(length, dtype=bool)
+    if thrust_lon_deg is None or thrust_lat_deg is None or length == 0:
+        return None, mask
+    valid = np.isfinite(thrust_lon_deg) & np.isfinite(thrust_lat_deg)
+    if not bool(valid.any()):
+        return None, mask
+    plus_z = np.zeros((length, 3), dtype=np.float64)
+    lon = np.deg2rad(thrust_lon_deg[valid])
+    lat = np.deg2rad(thrust_lat_deg[valid])
+    cos_lat = np.cos(lat)
+    plus_z[valid, 0] = cos_lat * np.cos(lon)
+    plus_z[valid, 1] = cos_lat * np.sin(lon)
+    plus_z[valid, 2] = np.sin(lat)
+    return plus_z, valid
+
+
 def _saved_thrust_attitude(rows: list[dict[str, float | str]]) -> tuple[np.ndarray | None, np.ndarray]:
     mask = np.zeros(len(rows), dtype=bool)
     plus_z = np.zeros((len(rows), 3), dtype=np.float64)
@@ -1806,6 +2644,26 @@ def _min_burn_sun_margin(
     if not margins:
         return float("inf")
     return min(margins)
+
+
+def _ecef_from_geodetic_arrays(
+    longitude_deg: np.ndarray,
+    latitude_deg: np.ndarray,
+    altitude_m: np.ndarray,
+) -> np.ndarray:
+    lon = np.deg2rad(longitude_deg)
+    lat = np.deg2rad(latitude_deg)
+    e2 = EARTH_FLATTENING * (2.0 - EARTH_FLATTENING)
+    sin_lat = np.sin(lat)
+    cos_lat = np.cos(lat)
+    n = EARTH_RADIUS_M / np.sqrt(1.0 - e2 * sin_lat * sin_lat)
+    return np.column_stack(
+        (
+            (n + altitude_m) * cos_lat * np.cos(lon),
+            (n + altitude_m) * cos_lat * np.sin(lon),
+            (n * (1.0 - e2) + altitude_m) * sin_lat,
+        )
+    )
 
 
 def _ecef_from_geodetic(longitude_deg: float, latitude_deg: float, altitude_m: float) -> np.ndarray:

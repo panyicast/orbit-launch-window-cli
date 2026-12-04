@@ -165,3 +165,100 @@ def test_serve_mode_persistent_ndjson(tmp_path: Path) -> None:
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+def test_batch_evaluator_matches_scalar_across_modes() -> None:
+    from datetime import timedelta
+    from smart.services import launch_window as lw
+    from smart.services.time_utils import parse_utc
+
+    f4_lw_dict = json.loads((PRESETS_F4 / "launch_window.json").read_text(encoding="utf-8"))
+    f4_strategy = json.loads((PRESETS_F4 / "maneuver_strategy.json").read_text(encoding="utf-8"))
+    orbit_csv = PRESETS_F4 / "full_orbit_history.csv"
+
+    cfg = lw.config_from_payload(f4_lw_dict)
+    assets = lw.tracking_assets_from_config(cfg)
+    maneuvers = lw.parse_maneuver_intervals(f4_strategy)
+    ref_t0 = lw.reference_t0_utc_from_strategy(f4_strategy)
+
+    base_t0 = parse_utc("2026-05-15T07:35:00Z")
+    t0_epochs = [base_t0 + timedelta(minutes=37 * i) for i in range(12)]
+
+    # 1. Standard F4 table mode with reference ECEF thrust attitude
+    timeline_ref = lw.build_orbit_timeline(orbit_csv, assets, maneuvers=maneuvers, reference_t0_utc=ref_t0)
+    plan_ref = lw.prepare_scan_plan(timeline_ref, maneuvers, cfg, jd_ref=lw._julian_date(t0_epochs[len(t0_epochs) // 2]))
+    batch_ref = lw.evaluate_epochs_batch(t0_epochs, plan=plan_ref)
+
+    for ep, (b_ok, b_metrics, b_fail) in zip(t0_epochs, batch_ref):
+        s_ok, s_metrics, s_fail = lw._evaluate_candidate(ep, timeline=timeline_ref, maneuvers=maneuvers, config=cfg)
+        assert b_ok == s_ok
+        assert b_fail == s_fail
+        assert b_metrics["constraint_results"] == s_metrics["constraint_results"]
+        for key in (
+            "first_orbit_shadow_min",
+            "no_shadow_period_shadow_min",
+            "separation_shadow_min",
+            "longest_shadow_min",
+            "max_tracking_gap_min",
+            "min_burn_sun_margin_deg",
+        ):
+            assert abs(float(b_metrics[key]) - float(s_metrics[key])) <= 1e-5, f"mismatch on {key} at {ep}"
+
+    # 2. Fallback ECI thrust attitude mode (no saved/reference thrust_plus_z_ecef) + minus_z axis
+    timeline_eci = dict(timeline_ref)
+    timeline_eci["thrust_plus_z_ecef"] = None
+    timeline_eci["thrust_attitude_mask"] = timeline_ref["thrust_attitude_mask"] & False
+    cfg_minus = lw.config_from_payload({**f4_lw_dict, "burn_sun_axis": "minus_z"})
+    plan_eci = lw.prepare_scan_plan(timeline_eci, maneuvers, cfg_minus, jd_ref=lw._julian_date(t0_epochs[0]))
+    batch_eci = lw.evaluate_epochs_batch(t0_epochs[:6], plan=plan_eci)
+    for ep, (b_ok, b_metrics, b_fail) in zip(t0_epochs[:6], batch_eci):
+        s_ok, s_metrics, s_fail = lw._evaluate_candidate(ep, timeline=timeline_eci, maneuvers=maneuvers, config=cfg_minus)
+        assert b_ok == s_ok
+        assert b_fail == s_fail
+        assert abs(float(b_metrics["min_burn_sun_margin_deg"]) - float(s_metrics["min_burn_sun_margin_deg"])) <= 1e-5
+
+    # 3. Legacy check mode (empty constraint_rows)
+    cfg_legacy = lw.config_from_payload({**f4_lw_dict, "constraint_rows": []})
+    plan_legacy = lw.prepare_scan_plan(timeline_ref, maneuvers, cfg_legacy, jd_ref=lw._julian_date(t0_epochs[0]))
+    batch_legacy = lw.evaluate_epochs_batch(t0_epochs[:6], plan=plan_legacy)
+    for ep, (b_ok, b_metrics, b_fail) in zip(t0_epochs[:6], batch_legacy):
+        s_ok, s_metrics, s_fail = lw._evaluate_candidate(ep, timeline=timeline_ref, maneuvers=maneuvers, config=cfg_legacy)
+        assert b_ok == s_ok
+        assert b_fail == s_fail
+        assert b_metrics["constraint_results"] == s_metrics["constraint_results"]
+
+
+def test_merge_gantt_rows_single_pass() -> None:
+    samples = [
+        {
+            "launch_utc": "2026-05-15T07:00:00Z",
+            "ok": True,
+            "constraint_results": [
+                {"name": "C1", "passed": True, "enabled": True},
+                {"name": "C2", "passed": False, "enabled": False},
+            ],
+        },
+        {
+            "launch_utc": "2026-05-15T07:10:00Z",
+            "ok": False,
+            "constraint_results": [
+                {"name": "C1", "passed": True, "enabled": True},
+                {"name": "C3", "passed": True, "enabled": True},
+            ],
+        },
+        {
+            "launch_utc": "2026-05-15T07:20:00Z",
+            "ok": True,
+            "constraint_results": [
+                {"name": "C1", "passed": False, "enabled": True},
+                {"name": "C3", "passed": True, "enabled": True},
+            ],
+        },
+    ]
+    rows = engine_cli._merge_gantt_rows(samples)
+    assert [r["label"] for r in rows] == ["发射窗口计算结果", "C1", "C3"]
+    assert len(rows[0]["segments"]) == 2
+    assert rows[0]["segments"][0]["duration_min"] == 10.0
+    assert rows[1]["segments"][0]["duration_min"] == 20.0
+    assert rows[2]["segments"][0]["duration_min"] == 20.0
+    assert engine_cli._merge_gantt_rows([]) == []

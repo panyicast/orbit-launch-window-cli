@@ -575,23 +575,38 @@ def _read_samples_csv(
     }
 
 
-def _get_cached_timeline(orbit_csv: Path, assets: list[lw_svc.TrackingAsset]) -> dict[str, Any]:
+def _get_cached_timeline(
+    orbit_csv: Path,
+    assets: list[lw_svc.TrackingAsset],
+    *,
+    maneuvers: list[lw_svc.ManeuverInterval] | None = None,
+    reference_t0_utc: datetime | None = None,
+) -> dict[str, Any]:
     stat = orbit_csv.stat()
     assets_key = tuple(
         (a.name, round(a.longitude_deg, 5), round(a.latitude_deg, 5), round(a.altitude_m, 2), a.asset_type)
         for a in assets
     )
-    cache_key = (str(orbit_csv.resolve()), stat.st_mtime_ns, stat.st_size, assets_key)
+    maneuvers_key = tuple(
+        (m.maneuver_index, round(m.start_min, 6), round(m.end_min, 6), round(m.delta_deg, 6), m.dv_direction)
+        for m in (maneuvers or [])
+    )
+    ref_t0_key = format_utc(reference_t0_utc) if reference_t0_utc is not None else ""
+    cache_key = (str(orbit_csv.resolve()), stat.st_mtime_ns, stat.st_size, assets_key, maneuvers_key, ref_t0_key)
     with _TIMELINE_CACHE_LOCK:
         if _TIMELINE_CACHE["key"] == cache_key and _TIMELINE_CACHE["timeline"] is not None:
             return _TIMELINE_CACHE["timeline"]
 
-    orbit_rows = lw_svc.load_orbit_history_rows(orbit_csv)
-    timeline = lw_svc._build_timeline(orbit_rows, assets)
+    timeline = lw_svc.build_orbit_timeline(
+        orbit_csv,
+        assets,
+        maneuvers=maneuvers,
+        reference_t0_utc=reference_t0_utc,
+    )
     with _TIMELINE_CACHE_LOCK:
         _TIMELINE_CACHE["key"] = cache_key
         _TIMELINE_CACHE["timeline"] = timeline
-        _TIMELINE_CACHE["orbit_rows"] = orbit_rows
+        _TIMELINE_CACHE["orbit_rows"] = None
     return timeline
 
 
@@ -622,8 +637,16 @@ def _compute_single_window_diagnostics(payload: dict[str, Any]) -> dict[str, Any
     cfg_dict = lw_svc.normalize_launch_window_config(payload.get("launch_window_config"))
     lw_cfg = lw_svc.config_from_payload(cfg_dict)
     assets = lw_svc.tracking_assets_from_config(lw_cfg)
-    timeline = _get_cached_timeline(orbit_csv, assets)
-    maneuvers = lw_svc._parse_maneuver_intervals(maneuver_strategy)
+    if not assets:
+        assets = lw_svc.default_tracking_assets()
+    maneuvers = lw_svc.parse_maneuver_intervals(maneuver_strategy)
+    reference_t0_utc = lw_svc.reference_t0_utc_from_strategy(maneuver_strategy)
+    timeline = _get_cached_timeline(
+        orbit_csv,
+        assets,
+        maneuvers=maneuvers,
+        reference_t0_utc=reference_t0_utc,
+    )
     params = lw_svc._constraint_time_parameters(maneuvers)
 
     elapsed_min: np.ndarray = timeline["elapsed_min"]
@@ -689,35 +712,41 @@ def _compute_single_window_diagnostics(payload: dict[str, Any]) -> dict[str, Any
     sweep_end = win_end_dt + timedelta(minutes=60)
     total_span_min = max(30.0, (sweep_end - sweep_start).total_seconds() / 60.0)
     sweep_step = max(2.0, round(total_span_min / 55.0))
-    sweep_points: list[dict[str, Any]] = []
+    sweep_launch_epochs: list[datetime] = []
     cur = sweep_start
     while cur <= sweep_end + timedelta(seconds=1):
-        t0_c = cur + timedelta(seconds=rocket_s)
-        ok_c, metrics_c, fail_c = lw_svc._evaluate_candidate(
-            t0_c, timeline=timeline, maneuvers=maneuvers, config=lw_cfg
-        )
-        sun_v = lw_svc._sun_unit_ecef_for_elapsed(t0_c, elapsed_min)
-        body_z = lw_svc._body_plus_z_ecef_for_attitude(t0_c, timeline, maneuvers, sun_v)
-        th_s = lw_svc._theta_s_deg_from_body_plus_z(body_z, sun_v, lw_cfg.burn_sun_axis)
-        b_thetas = {}
-        for mv in maneuvers:
-            m = (elapsed_min >= mv.start_min) & (elapsed_min <= mv.end_min)
-            val = float(np.nanmax(th_s[m])) if m.any() and not np.all(np.isnan(th_s[m])) else 0.0
-            b_thetas[f"T{mv.maneuver_index}"] = round(val, 2)
+        sweep_launch_epochs.append(cur)
+        cur += timedelta(minutes=sweep_step)
 
+    rocket_delta = timedelta(seconds=rocket_s)
+    sweep_t0_epochs = [ep + rocket_delta for ep in sweep_launch_epochs]
+    jd_mid = lw_svc._julian_date(sweep_t0_epochs[len(sweep_t0_epochs) // 2]) if sweep_t0_epochs else None
+    diag_plan = lw_svc.prepare_scan_plan(
+        timeline,
+        maneuvers,
+        lw_cfg,
+        jd_ref=jd_mid,
+        force_burn_sun_angle=True,
+    )
+    sweep_evals = lw_svc.evaluate_epochs_batch(
+        sweep_t0_epochs,
+        plan=diag_plan,
+        include_burn_thetas=True,
+    )
+    sweep_points: list[dict[str, Any]] = []
+    for ep, (ok_c, metrics_c, fail_c) in zip(sweep_launch_epochs, sweep_evals):
         sweep_points.append(
             {
-                "launch_utc": format_utc(cur),
-                "launch_bj": cur.astimezone(BEIJING_TZ).strftime("%H:%M"),
-                "launch_bj_full": cur.astimezone(BEIJING_TZ).strftime("%Y-%m-%d %H:%M"),
+                "launch_utc": format_utc(ep),
+                "launch_bj": ep.astimezone(BEIJING_TZ).strftime("%H:%M"),
+                "launch_bj_full": ep.astimezone(BEIJING_TZ).strftime("%Y-%m-%d %H:%M"),
                 "ok": bool(ok_c),
                 "failure": str(fail_c or ""),
                 "first_orbit_shadow_min": round(float(metrics_c.get("first_orbit_shadow_min", 0.0)), 2),
                 "longest_shadow_min": round(float(metrics_c.get("longest_shadow_min", 0.0)), 2),
-                "burn_theta_s": b_thetas,
+                "burn_theta_s": dict(metrics_c.get("burn_max_theta") or {}),
             }
         )
-        cur += timedelta(minutes=sweep_step)
 
     # 2. Detailed audit for the exact selected `launch_dt`
     det = _eval_epoch_details(launch_dt)
@@ -749,6 +778,8 @@ def _compute_single_window_diagnostics(payload: dict[str, Any]) -> dict[str, Any
         ctype = str(row.get("condition_type") or "").strip()
         s_min = float(lw_svc._resolve_constraint_time_value(row.get("start_min"), params))
         e_min = float(lw_svc._resolve_constraint_time_value(row.get("end_min"), params))
+        if e_min < s_min:
+            s_min, e_min = e_min, s_min
         mask = (elapsed_min >= s_min) & (elapsed_min <= e_min)
         bj_start = (t0_dt + timedelta(minutes=s_min)).astimezone(BEIJING_TZ).strftime("%m-%d %H:%M")
         bj_end = (t0_dt + timedelta(minutes=e_min)).astimezone(BEIJING_TZ).strftime("%m-%d %H:%M")
@@ -767,7 +798,8 @@ def _compute_single_window_diagnostics(payload: dict[str, Any]) -> dict[str, Any
             margin = "满足" if passed else f"-{sh_dur:.1f} min"
             status_kind = "pass" if passed else "fail"
         elif ctype == lw_svc.CONSTRAINT_TYPE_THETA_S:
-            max_th = float(np.nanmax(theta_s[mask])) if mask.any() else 0.0
+            th_slice = theta_s[mask]
+            max_th = float(np.nanmax(th_slice)) if th_slice.size and not np.all(np.isnan(th_slice)) else 0.0
             lim = float(lw_cfg.burn_sun_angle_max_deg)
             diff = lim - max_th
             passed = max_th <= lim
@@ -806,22 +838,22 @@ def _compute_single_window_diagnostics(payload: dict[str, Any]) -> dict[str, Any
                 if col_i < mat.shape[1] and mask.any() and bool(np.any(mat[mask, col_i])):
                     active_names.append(_cn_station(asset.name))
             if ctype == lw_svc.CONSTRAINT_TYPE_GROUND_VISIBLE and mask.any() and ground_elev.shape[1] > 0:
-                best_el_per_t = np.nanmax(
-                    np.where(g_vis_mat[mask], ground_elev[mask], np.nan), axis=1
-                )
-                valid_el = best_el_per_t[np.isfinite(best_el_per_t)]
-                if valid_el.size:
-                    min_el = float(np.min(valid_el))
-                    max_el = float(np.max(valid_el))
+                g_sub_vis = g_vis_mat[mask]
+                row_has_vis = np.any(g_sub_vis, axis=1)
+                if bool(np.any(row_has_vis)):
+                    masked_el = np.where(g_sub_vis[row_has_vis], ground_elev[mask][row_has_vis], -np.inf)
+                    best_el_per_t = np.max(masked_el, axis=1)
+                    min_el = float(np.min(best_el_per_t))
+                    max_el = float(np.max(best_el_per_t))
                     peak_metric = f"仰角 {min_el:.1f}°~{max_el:.1f}°"
                     min_margin_deg = min_el - lw_cfg.ground_station_min_elevation_deg
             elif ctype == lw_svc.CONSTRAINT_TYPE_RELAY_VISIBLE and mask.any() and det["r_theta_st"].shape[1] > 0:
-                best_off = np.nanmin(
-                    np.where(r_vis_mat[mask], det["r_theta_st"][mask], np.nan), axis=1
-                )
-                valid_off = best_off[np.isfinite(best_off)]
-                if valid_off.size:
-                    peak_metric = f"偏角 {float(np.min(valid_off)):.1f}°~{float(np.max(valid_off)):.1f}°"
+                r_sub_vis = r_vis_mat[mask]
+                row_has_vis = np.any(r_sub_vis, axis=1)
+                if bool(np.any(row_has_vis)):
+                    masked_off = np.where(r_sub_vis[row_has_vis], det["r_theta_st"][mask][row_has_vis], np.inf)
+                    best_off = np.min(masked_off, axis=1)
+                    peak_metric = f"偏角 {float(np.min(best_off)):.1f}°~{float(np.max(best_off)):.1f}°"
 
             stations_str = " / ".join(active_names) if active_names else "无可视站星"
             measured = f"{stations_str} ({peak_metric})" if peak_metric else f"{stations_str} · 覆盖 {cov_ratio:.0f}%"
