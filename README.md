@@ -1,0 +1,67 @@
+# 发射窗口计算 CLI（独立运行版）
+
+本目录为从变轨策略引擎拆分独立出来的**纯发射窗口扫描与约束评估 CLI 引擎**，与 `1.变轨策略CLI` 完全解耦，仅依赖 `numpy`（无 SciPy、无 SPICE 内核依赖），并支持 Python 3.8.10 独立运行与 PyInstaller 打包。
+
+## 目录结构
+
+- `.venv/`：独立的 Python 3.8.10 虚拟环境（依赖清单见 `requirements.txt`）
+- `engine/engine_cli.py`：无头计算 CLI 入口（UTF-8 NDJSON 输入输出）
+- `engine/src/smart/services/launch_window.py`：发射窗口扫描核心算法（地影、地面站/中继星测控可见性、点火太阳角、轨道倾角约束评估与窗口合并）
+- `engine/src/smart/services/time_utils.py`：轻量 UTC 时间解析/格式化工具
+- `engine/tests/test_launch_window_cli.py`：CLI 与 F4 发射窗口回归测试
+- `engine/launch_window_engine.spec`：PyInstaller 打包配置
+- `presets/F4/`：F4 发射窗口预设配置（`launch_window.json`、`maneuver_strategy.json`、`full_orbit_history.csv`）
+- `scripts/build-engine.ps1`：本地独立引擎打包与冒烟测试脚本
+- `run_cli.bat`：CLI 便捷启动脚本（自动清空 `PYTHONPATH` / `PYTHONHOME`）
+
+## 环境依赖
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+主要依赖（`requirements.txt`）：
+- `numpy==1.24.4`
+- `pytest==7.4.4`
+- `pyinstaller==5.13.2`
+
+## 与变轨策略 CLI 的上下游接口
+
+上游（`1.变轨策略CLI`）执行 `maneuver_optimize` 后会产出：
+1. `artifacts.orbit_history_csv`（例如 `full_orbit_history.csv`）
+2. `artifacts.maneuver_strategy_json`（或返回对象中的 `maneuver_strategy` JSON）
+
+将这两个文件/对象与 `launch_window_config` 传入本 CLI 的 `launch_window` 命令，即可独立完成发射窗口扫描，并输出：
+- `windows`：可行发射窗口列表（含 UTC/北京时间起止、长度、入轨 T0、地影与起止限制条件）
+- `gantt_rows`：窗口与各约束分项甘特图区间
+- `results_csv`（`launch_window_results.csv`）与 `samples_csv`（`launch_window_samples.csv`）
+
+## CLI 使用方式
+
+### 1. 通过请求文件运行（单次请求）
+
+```powershell
+.\run_cli.bat --request-file request.json
+```
+
+### 2. 通过标准输入流运行（常驻 `--serve` 模式）
+
+```powershell
+.\run_cli.bat --serve
+```
+
+每行输入一条 JSON 请求（UTF-8），程序逐行输出 `type: "progress"` 或 `type: "result"` 的 NDJSON 响应；发送 `{"command": "shutdown", "payload": {}}` 退出。
+
+### 3. 支持的 CLI 命令
+
+- `health`：检查 Python 版本、NumPy 状态与预设路径
+- `defaults`：获取默认发射窗口配置与 F4 预设
+- `launch_window`：扫描可行发射窗口并输出 CSV 与甘特图数据
+
+## 运行单元测试
+
+```powershell
+$env:PYTHONPATH = ""
+$env:PYTHONHOME = ""
+.\.venv\Scripts\python.exe -m pytest engine\tests\test_launch_window_cli.py -v
+```

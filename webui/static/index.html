@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>发射窗口计算工作台 · SMART Launch Window CLI</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sticky Top Mission Command Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btn-toggle-rail" class="btn btn-icon btn-sm" title="折叠/展开左侧导航栏">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>
+          </svg>
+        </button>
+        <div class="brand">
+          <div class="brand-mark">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8">
+              <circle cx="12" cy="12" r="3.5"/>
+              <ellipse cx="12" cy="12" rx="9.5" ry="4.2" transform="rotate(-28 12 12)"/>
+              <path d="M18.5 6.5 L20.5 4.5" stroke-linecap="round"/>
+              <circle cx="19.5" cy="7.5" r="1.5" fill="currentColor"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">发射窗口计算工作台</span>
+            <span class="brand-sub">SMART Launch Window CLI</span>
+          </div>
+        </div>
+        <div class="divider-v"></div>
+        <select id="upstream-select" class="topbar-select mono" title="选择上游变轨策略计算结果"></select>
+        <button id="btn-refresh-upstream" class="btn btn-sm" title="重新扫描上游 1.变轨策略CLI 最新计算结果">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+          </svg>
+          刷新上游
+        </button>
+        <button id="btn-preset-f4" class="btn btn-sm" title="恢复 F4 发射窗口约束预设">F4 预设</button>
+        <button id="btn-json-modal" class="btn btn-sm" title="查看/编辑完整发射窗口 JSON 配置">JSON 配置</button>
+        <button id="btn-import-json" class="btn btn-sm" title="导入本地 launch_window.json">导入</button>
+        <input id="file-import-json" type="file" accept=".json" style="display:none" />
+        <button id="btn-export-json" class="btn btn-sm" title="导出当前 launch_window.json">导出</button>
+      </div>
+
+      <div class="topbar-center">
+        <span id="badge-upstream" class="pill"><span class="dot"></span>上游检测中...</span>
+        <span id="badge-engine" class="pill"><span class="dot"></span>引擎检测中...</span>
+        <span id="badge-network" class="pill pill-cyan mono">3站+2星</span>
+        <div class="seg-control" id="tz-toggle" title="切换时间显示制式">
+          <button type="button" class="seg-btn active" data-tz="bjt">北京时间</button>
+          <button type="button" class="seg-btn" data-tz="utc">UTC</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btn-quick-export-csv" class="btn btn-sm" disabled title="下载最近一次扫描的可行窗口结果 CSV">导出 CSV</button>
+        <button id="btn-run-scan" class="btn btn-primary btn-sm">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
+            <polygon points="6 4 20 12 6 20 6 4"/>
+          </svg>
+          运行发射窗口扫描
+        </button>
+      </div>
+    </header>
+
+    <!-- Live SSE Computation Progress Strip -->
+    <div id="progress-strip" class="progress-strip hidden">
+      <div class="spinner"></div>
+      <span id="progress-text" class="mono progress-msg">正在初始化发射窗口扫描...</span>
+      <div class="progress-bar-outer">
+        <div id="progress-bar-fill" class="progress-bar-fill"></div>
+      </div>
+      <span id="progress-pct" class="mono progress-pct">0%</span>
+    </div>
+
+    <!-- Main Body -->
+    <div class="app-body">
+      <!-- Left Module Navigation Rail -->
+      <aside id="nav-rail" class="nav-rail">
+        <div>
+          <div class="nav-section-title">
+            <span>工程工作流</span>
+            <span class="mono">V2.0</span>
+          </div>
+          <nav class="nav-list" id="nav-list">
+            <button class="nav-item active" data-module="scan">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/>
+                <path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/>
+                <path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/>
+                <path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/>
+              </svg>
+              <span class="nav-label">发射窗口扫描</span>
+            </button>
+            <button class="nav-item" data-module="constraints">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+                <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+                <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+                <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+              </svg>
+              <span class="nav-label">约束矩阵配置</span>
+              <span id="nav-badge-constraints" class="nav-count mono">11</span>
+            </button>
+            <button class="nav-item" data-module="network">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <circle cx="12" cy="12" r="9"/><path d="M3 12h18"/>
+                <path d="M12 3a13 13 0 0 1 0 18"/><path d="M12 3a13 13 0 0 0 0 18"/>
+              </svg>
+              <span class="nav-label">测控站网管理</span>
+              <span id="nav-badge-network" class="nav-count mono">3+2</span>
+            </button>
+            <button class="nav-item" data-module="diagnostics">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+              </svg>
+              <span class="nav-label">单窗口诊断分析</span>
+            </button>
+            <button class="nav-item" data-module="exports">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                <polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><polyline points="9 15 12 18 15 15"/>
+              </svg>
+              <span class="nav-label">导出与星历归档</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="rail-footer">
+          <div class="health-mini" id="btn-open-health" title="查看发射窗口引擎与上游联动诊断">
+            <span class="rail-footer-text">上游变轨联动</span>
+            <span id="rail-health-dot" class="pill pill-emerald" style="padding:1px 7px; font-size:10px;">已连接</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Active Module Stage -->
+      <main id="workspace-stage" class="workspace-stage"></main>
+    </div>
+  </div>
+
+  <!-- Full JSON Config Editor Modal -->
+  <div id="json-modal" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="card-header">
+        <span class="card-title">完整发射窗口 JSON 配置编辑器（launch_window_config）</span>
+        <div class="row-gap">
+          <button id="btn-json-format" class="btn btn-sm">格式化</button>
+          <button id="btn-json-apply" class="btn btn-primary btn-sm">应用到工作台</button>
+          <button id="btn-json-close" class="btn btn-sm">关闭</button>
+        </div>
+      </div>
+      <div class="card-body modal-body-col">
+        <textarea id="json-editor-textarea" class="code-textarea mono"></textarea>
+        <div id="json-editor-error" class="error-line"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Upload Custom Upstream Maneuver Pair Modal -->
+  <div id="upload-modal" class="modal-backdrop hidden">
+    <div class="modal-box" style="max-width:560px; height:auto;">
+      <div class="card-header">
+        <span class="card-title">手动导入上游变轨结果（CSV + JSON）</span>
+        <button id="btn-upload-close" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="card-body" style="display:flex; flex-direction:column; gap:12px;">
+        <p class="muted-note" style="margin:0;">当需要脱离 <code>1.变轨策略CLI/webui/runs</code> 使用独立算例时，可同时选择 <code>full_orbit_history.csv</code> 与 <code>maneuver_strategy.json</code> 导入。</p>
+        <div class="field-group">
+          <label>轨道历史 CSV（full_orbit_history.csv）</label>
+          <input id="input-upload-csv" type="file" accept=".csv" />
+        </div>
+        <div class="field-group">
+          <label>变轨策略 JSON（maneuver_strategy.json）</label>
+          <input id="input-upload-strat" type="file" accept=".json" />
+        </div>
+        <div id="upload-error" class="error-line"></div>
+        <div class="row-gap" style="justify-content:flex-end;">
+          <button id="btn-upload-submit" class="btn btn-primary btn-sm">上传并设为当前数据源</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Health & Upstream Diagnostics Modal -->
+  <div id="health-modal" class="modal-backdrop hidden">
+    <div class="modal-box" style="max-width:600px; height:auto;">
+      <div class="card-header">
+        <span class="card-title">计算引擎与上游变轨联动诊断</span>
+        <button id="btn-health-close" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="card-body" id="health-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- File Preview Modal -->
+  <div id="preview-modal" class="modal-backdrop hidden">
+    <div class="modal-box" style="max-width:960px; height:76vh;">
+      <div class="card-header">
+        <span id="preview-modal-title" class="card-title mono">文件预览</span>
+        <button id="btn-preview-close" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="card-body modal-body-col">
+        <pre id="preview-modal-pre" class="preview-pre mono"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/charts.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
