@@ -421,3 +421,65 @@ def test_high_fidelity_models_and_custom_constraints() -> None:
     assert b_fail == s_fail == "最大倾角限制"
     assert "最大倾角限制" in b_m["failed_constraints"]
     assert b_m["failed_constraints"] == s_m["failed_constraints"]
+
+
+def test_oblate_earth_shadow_and_interpolated_boundaries() -> None:
+    import numpy as np
+    from smart.services import launch_window as lw
+    from smart.services.time_utils import parse_utc
+
+    f4_lw = json.loads((PRESETS_F4 / "launch_window.json").read_text(encoding="utf-8"))
+    f4_strategy = json.loads((PRESETS_F4 / "maneuver_strategy.json").read_text(encoding="utf-8"))
+    orbit_csv = PRESETS_F4 / "full_orbit_history.csv"
+    maneuvers = lw.parse_maneuver_intervals(f4_strategy)
+    ref_t0 = lw.reference_t0_utc_from_strategy(f4_strategy)
+    assets = lw.tracking_assets_from_config(lw.config_from_payload(f4_lw))
+
+    # 1. Exact geometric verification of WGS84 oblate Earth shadow vs spherical Earth
+    # Polar point 10 km above polar radius (b + 10 km < a): inside spherical cylinder, outside WGS84 ellipsoid!
+    polar_point = np.asarray([[-10_000_000.0, 0.0, lw.EARTH_POLAR_RADIUS_M + 10_000.0]], dtype=np.float64)
+    sun_x = np.asarray([[1.0, 0.0, 0.0]], dtype=np.float64)
+    dummy_tl = {"elapsed_min": np.asarray([0.0]), "positions": polar_point}
+    t0_probe = parse_utc("2026-05-15T07:35:00Z")
+
+    sh_sphere, margin_sphere = lw._shadow_flags_and_margin(
+        t0_probe, dummy_tl, sun_vectors=sun_x, use_oblate_earth_shadow=False
+    )
+    sh_oblate, margin_oblate = lw._shadow_flags_and_margin(
+        t0_probe, dummy_tl, sun_vectors=sun_x, use_oblate_earth_shadow=True
+    )
+    assert bool(sh_sphere[0]) is True and float(margin_sphere[0]) < 0.0
+    assert bool(sh_oblate[0]) is False and float(margin_oblate[0]) > 0.0
+
+    # 2. Batch vs scalar equivalence with oblate + conical + zero-crossing interpolation enabled together
+    cfg_hi_fi = lw.config_from_payload(
+        {
+            **f4_lw,
+            "shadow_model": lw.SHADOW_MODEL_CONICAL_PENUMBRA,
+            "use_oblate_earth_shadow": True,
+            "interpolate_shadow_boundaries": True,
+            "use_geodetic_station_normal": True,
+            "check_relay_earth_occlusion": True,
+        }
+    )
+    tl = lw.build_orbit_timeline(
+        orbit_csv,
+        assets,
+        maneuvers=maneuvers,
+        reference_t0_utc=ref_t0,
+        use_geodetic_station_normal=True,
+        check_relay_earth_occlusion=True,
+        use_oblate_earth=True,
+    )
+    plan = lw.prepare_scan_plan(tl, maneuvers, cfg_hi_fi, jd_ref=lw._julian_date(t0_probe))
+    b_ok, b_m, b_fail = lw.evaluate_epochs_batch([t0_probe], plan=plan)[0]
+    s_ok, s_m, s_fail = lw._evaluate_candidate(t0_probe, timeline=tl, maneuvers=maneuvers, config=cfg_hi_fi)
+    assert b_ok == s_ok and b_fail == s_fail
+    for key in ("first_orbit_shadow_min", "no_shadow_period_shadow_min", "separation_shadow_min", "longest_shadow_min"):
+        assert abs(float(b_m[key]) - float(s_m[key])) <= 1e-5, f"mismatch on {key}"
+    # Zero-crossing interpolated longest shadow should have sub-minute fractional precision
+    assert abs(b_m["longest_shadow_min"] - round(b_m["longest_shadow_min"])) > 1e-3
+
+    # 3. Verify webui/server.py has zero private lw_svc._ couplings
+    server_src = (PROJECT_ROOT / "webui" / "server.py").read_text(encoding="utf-8")
+    assert "lw_svc._" not in server_src

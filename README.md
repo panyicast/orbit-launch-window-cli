@@ -6,7 +6,10 @@
 
 - `.venv/`：独立的 Python 3.8.10 虚拟环境（依赖清单见 `requirements.txt`）
 - `engine/engine_cli.py`：无头计算 CLI 入口（UTF-8 NDJSON 输入输出）
-- `engine/src/smart/services/launch_window.py`：发射窗口扫描核心算法（地影、地面站/中继星测控可见性、点火太阳角、轨道倾角约束评估与窗口合并）
+- `engine/src/smart/services/launch_window_config.py`：配置数据类、预设、归一化与约束时间表达式解析
+- `engine/src/smart/services/launch_window_geometry.py`：天文太阳/GMST、测控可见性/遮挡、姿态、圆柱/锥形/WGS84 扁球地影与过零插值几何
+- `engine/src/smart/services/launch_window_scanner.py`：列式轨道加载、Chebyshev-GMST 批处理扫描引擎、窗口二分精化与公共单窗口诊断 API
+- `engine/src/smart/services/launch_window.py`：统一公共门面（兼容重导出上述模块的全部公共接口）
 - `engine/src/smart/services/time_utils.py`：轻量 UTC 时间解析/格式化工具
 - `engine/tests/test_launch_window_cli.py`：CLI、F4 发射窗口回归、批处理等价性与物理精度开关测试
 - `engine/tests/test_webui_server.py`：本地 WebUI 服务端与单窗口诊断接口测试
@@ -67,6 +70,8 @@
 - `sample_step_min`（下限 `0.1` min）：扫描时间步长
 - `refine_window_boundaries`（默认 `false`）与 `boundary_refine_tol_s`（默认 `5.0`）：对粗扫检出的窗口前沿/后沿执行二分精化
 - `shadow_model`（默认 `"cylindrical"`）：地影模型，可选 `"cylindrical"`（圆柱）、`"conical_umbra"`（锥形本影）、`"conical_penumbra"`（锥形半影）
+- `use_oblate_earth_shadow`（默认 `false`）：启用 WGS84 椭球地球扁率地影（同时作用于中继星地球遮挡判定）
+- `interpolate_shadow_boundaries`（默认 `false`）：在主扫描与诊断链路中启用地影边界过零线性插值时长（消除离散步长量化误差）
 - `use_geodetic_station_normal`（默认 `false`）：启用 WGS84 椭球面大地法向计算地面站仰角
 - `check_relay_earth_occlusion`（默认 `false`）：启用中继星视线地球遮挡检测
 

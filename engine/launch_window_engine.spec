@@ -37,6 +37,9 @@ hiddenimports = [
     "smart.compat",
     "smart.runtime_paths",
     "smart.services.time_utils",
+    "smart.services.launch_window_config",
+    "smart.services.launch_window_geometry",
+    "smart.services.launch_window_scanner",
     "smart.services.launch_window",
 ]
 
