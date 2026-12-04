@@ -581,6 +581,8 @@ def _get_cached_timeline(
     *,
     maneuvers: list[lw_svc.ManeuverInterval] | None = None,
     reference_t0_utc: datetime | None = None,
+    use_geodetic_station_normal: bool = False,
+    check_relay_earth_occlusion: bool = False,
 ) -> dict[str, Any]:
     stat = orbit_csv.stat()
     assets_key = tuple(
@@ -592,7 +594,16 @@ def _get_cached_timeline(
         for m in (maneuvers or [])
     )
     ref_t0_key = format_utc(reference_t0_utc) if reference_t0_utc is not None else ""
-    cache_key = (str(orbit_csv.resolve()), stat.st_mtime_ns, stat.st_size, assets_key, maneuvers_key, ref_t0_key)
+    cache_key = (
+        str(orbit_csv.resolve()),
+        stat.st_mtime_ns,
+        stat.st_size,
+        assets_key,
+        maneuvers_key,
+        ref_t0_key,
+        bool(use_geodetic_station_normal),
+        bool(check_relay_earth_occlusion),
+    )
     with _TIMELINE_CACHE_LOCK:
         if _TIMELINE_CACHE["key"] == cache_key and _TIMELINE_CACHE["timeline"] is not None:
             return _TIMELINE_CACHE["timeline"]
@@ -602,6 +613,8 @@ def _get_cached_timeline(
         assets,
         maneuvers=maneuvers,
         reference_t0_utc=reference_t0_utc,
+        use_geodetic_station_normal=use_geodetic_station_normal,
+        check_relay_earth_occlusion=check_relay_earth_occlusion,
     )
     with _TIMELINE_CACHE_LOCK:
         _TIMELINE_CACHE["key"] = cache_key
@@ -646,6 +659,8 @@ def _compute_single_window_diagnostics(payload: dict[str, Any]) -> dict[str, Any
         assets,
         maneuvers=maneuvers,
         reference_t0_utc=reference_t0_utc,
+        use_geodetic_station_normal=lw_cfg.use_geodetic_station_normal,
+        check_relay_earth_occlusion=lw_cfg.check_relay_earth_occlusion,
     )
     params = lw_svc._constraint_time_parameters(maneuvers)
 
@@ -664,7 +679,12 @@ def _compute_single_window_diagnostics(payload: dict[str, Any]) -> dict[str, Any
     def _eval_epoch_details(l_dt: datetime) -> dict[str, Any]:
         t0_dt = l_dt + timedelta(seconds=rocket_s)
         sun_vecs = lw_svc._sun_unit_ecef_for_elapsed(t0_dt, elapsed_min)
-        shadow, _ = lw_svc._shadow_flags_and_margin(t0_dt, timeline, sun_vectors=sun_vecs)
+        shadow, _ = lw_svc._shadow_flags_and_margin(
+            t0_dt,
+            timeline,
+            sun_vectors=sun_vecs,
+            shadow_model=lw_cfg.shadow_model,
+        )
         body_z = lw_svc._body_plus_z_ecef_for_attitude(t0_dt, timeline, maneuvers, sun_vecs)
         theta_s = lw_svc._theta_s_deg_from_body_plus_z(body_z, sun_vecs, lw_cfg.burn_sun_axis)
         theta_st_ref = -sun_vecs
@@ -679,6 +699,9 @@ def _compute_single_window_diagnostics(payload: dict[str, Any]) -> dict[str, Any
             & (np.abs(relay_beta) <= lw_cfg.relay_beta_abs_max_deg)
             & (r_theta_st <= lw_cfg.relay_max_theta_st_deg)
         )
+        r_occluded = timeline.get("relay_occluded")
+        if r_occluded is not None and r_occluded.shape == r_vis_mat.shape:
+            r_vis_mat = r_vis_mat & (~r_occluded)
         g_cov = lw_svc._asset_matrix_any(g_vis_mat)
         r_cov = lw_svc._asset_matrix_any(r_vis_mat)
         all_cov = g_cov | r_cov
@@ -800,7 +823,8 @@ def _compute_single_window_diagnostics(payload: dict[str, Any]) -> dict[str, Any
         elif ctype == lw_svc.CONSTRAINT_TYPE_THETA_S:
             th_slice = theta_s[mask]
             max_th = float(np.nanmax(th_slice)) if th_slice.size and not np.all(np.isnan(th_slice)) else 0.0
-            lim = float(lw_cfg.burn_sun_angle_max_deg)
+            row_th = lw_svc._optional_float(row.get("threshold"))
+            lim = float(row_th if row_th is not None else lw_cfg.burn_sun_angle_max_deg)
             diff = lim - max_th
             passed = max_th <= lim
             axis_lbl = "+Z" if lw_cfg.burn_sun_axis == "plus_z" else "-Z"
@@ -808,6 +832,18 @@ def _compute_single_window_diagnostics(payload: dict[str, Any]) -> dict[str, Any
             threshold = f"≤ {lim:.1f}°"
             margin = f"{diff:+.2f}°"
             status_kind = "fail" if not passed else ("boundary" if diff < 2.0 else "pass")
+        elif ctype == lw_svc.CONSTRAINT_TYPE_INCLINATION:
+            inc_arr: np.ndarray = timeline["inclinations"]
+            inc_sub = inc_arr[mask] if mask.any() and inc_arr.size == elapsed_min.size else inc_arr
+            max_inc = float(np.nanmax(inc_sub)) if inc_sub.size and not np.all(np.isnan(inc_sub)) else 0.0
+            row_th = lw_svc._optional_float(row.get("threshold"))
+            lim = float(row_th if row_th is not None else lw_cfg.inclination_max_deg)
+            diff = lim - max_inc
+            passed = max_inc <= lim
+            measured = f"最大倾角 {max_inc:.2f}°"
+            threshold = f"≤ {lim:.1f}°"
+            margin = f"{diff:+.2f}°"
+            status_kind = "fail" if not passed else ("boundary" if diff < 0.5 else "pass")
         elif ctype in (
             lw_svc.CONSTRAINT_TYPE_GROUND_VISIBLE,
             lw_svc.CONSTRAINT_TYPE_RELAY_VISIBLE,

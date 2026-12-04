@@ -473,7 +473,7 @@
                   <div class="field-group">
                     <label><span>扫描步长</span></label>
                     <div class="input-with-unit">
-                      <input id="inp-step-min" type="number" step="0.5" min="1" class="input-num" value="${cfg.sample_step_min ?? 2.0}" />
+                      <input id="inp-step-min" type="number" step="0.5" min="0.1" class="input-num" value="${cfg.sample_step_min ?? 2.0}" />
                       <span class="input-unit">min</span>
                     </div>
                   </div>

@@ -262,3 +262,162 @@ def test_merge_gantt_rows_single_pass() -> None:
     assert rows[1]["segments"][0]["duration_min"] == 20.0
     assert rows[2]["segments"][0]["duration_min"] == 20.0
     assert engine_cli._merge_gantt_rows([]) == []
+
+
+def test_min_window_duration_and_boundary_bisection() -> None:
+    from datetime import timedelta
+    from smart.services import launch_window as lw
+    from smart.services.time_utils import parse_utc
+
+    f4_lw = json.loads((PRESETS_F4 / "launch_window.json").read_text(encoding="utf-8"))
+    f4_strategy = json.loads((PRESETS_F4 / "maneuver_strategy.json").read_text(encoding="utf-8"))
+    orbit_csv = PRESETS_F4 / "full_orbit_history.csv"
+
+    base_short = {
+        **f4_lw,
+        "start_utc": "2026-05-15T07:00:00Z",
+        "end_utc": "2026-05-15T10:00:00Z",
+    }
+
+    # 1. min_window_duration_min filters out windows shorter than threshold
+    wins_filtered, _ = lw.compute_launch_windows(
+        orbit_history_csv=orbit_csv,
+        maneuver_strategy=f4_strategy,
+        config=lw.config_from_payload({**base_short, "sample_step_min": 5.0, "min_window_duration_min": 130.0}),
+    )
+    assert len(wins_filtered) == 0
+
+    # 2. Coarse 10-min scan + boundary bisection matches fine 0.5-min scan closely
+    cfg_coarse_ref = lw.config_from_payload(
+        {
+            **base_short,
+            "sample_step_min": 10.0,
+            "min_window_duration_min": 60.0,
+            "refine_window_boundaries": True,
+            "boundary_refine_tol_s": 2.0,
+        }
+    )
+    wins_ref, _ = lw.compute_launch_windows(
+        orbit_history_csv=orbit_csv,
+        maneuver_strategy=f4_strategy,
+        config=cfg_coarse_ref,
+    )
+    assert len(wins_ref) == 1
+    w_ref = wins_ref[0]
+
+    cfg_fine = lw.config_from_payload({**base_short, "sample_step_min": 0.5, "min_window_duration_min": 60.0})
+    wins_fine, _ = lw.compute_launch_windows(
+        orbit_history_csv=orbit_csv,
+        maneuver_strategy=f4_strategy,
+        config=cfg_fine,
+    )
+    assert len(wins_fine) == 1
+    w_fine = wins_fine[0]
+
+    ref_start = parse_utc(w_ref.window_start_utc)
+    ref_end = parse_utc(w_ref.window_end_utc)
+    fine_start = parse_utc(w_fine.window_start_utc)
+    fine_end = parse_utc(w_fine.window_end_utc)
+    assert abs((ref_start - fine_start).total_seconds()) <= 45.0
+    assert abs((ref_end - fine_end).total_seconds()) <= 45.0
+
+    # Check exact pass/fail transition around refined boundaries
+    assets = lw.tracking_assets_from_config(cfg_coarse_ref)
+    maneuvers = lw.parse_maneuver_intervals(f4_strategy)
+    ref_t0 = lw.reference_t0_utc_from_strategy(f4_strategy)
+    timeline = lw.build_orbit_timeline(orbit_csv, assets, maneuvers=maneuvers, reference_t0_utc=ref_t0)
+    plan = lw.prepare_scan_plan(timeline, maneuvers, cfg_coarse_ref)
+    rd = timedelta(seconds=cfg_coarse_ref.rocket_flight_time_s)
+    probe = lw.evaluate_epochs_batch(
+        [
+            ref_start - timedelta(seconds=5) + rd,
+            ref_start + rd,
+            ref_end + rd,
+            ref_end + timedelta(seconds=5) + rd,
+        ],
+        plan=plan,
+    )
+    assert [item[0] for item in probe] == [False, True, True, False]
+
+
+def test_high_fidelity_models_and_custom_constraints() -> None:
+    from datetime import timedelta
+    import numpy as np
+    from smart.services import launch_window as lw
+    from smart.services.time_utils import parse_utc
+
+    f4_lw = json.loads((PRESETS_F4 / "launch_window.json").read_text(encoding="utf-8"))
+    f4_strategy = json.loads((PRESETS_F4 / "maneuver_strategy.json").read_text(encoding="utf-8"))
+    orbit_csv = PRESETS_F4 / "full_orbit_history.csv"
+    maneuvers = lw.parse_maneuver_intervals(f4_strategy)
+    ref_t0 = lw.reference_t0_utc_from_strategy(f4_strategy)
+
+    # 1. Relay Earth occlusion geometric unit check
+    relay_pos = np.asarray([[42_164_000.0, 0.0, 0.0]], dtype=np.float64)
+    sc_positions = np.asarray(
+        [
+            [7_000_000.0, 0.0, 0.0],    # same side as relay -> visible
+            [-7_000_000.0, 0.0, 0.0],   # opposite side behind Earth -> occluded
+        ],
+        dtype=np.float64,
+    )
+    occ = lw._relay_earth_occlusion_matrix(sc_positions, relay_pos)
+    assert occ.tolist() == [[False], [True]]
+
+    # 2. Geodetic station normal vs geocentric normal produces expected ~0.1-0.2 deg difference at mid-latitude
+    cfg_geo = lw.config_from_payload(
+        {
+            **f4_lw,
+            "use_geodetic_station_normal": True,
+            "check_relay_earth_occlusion": True,
+        }
+    )
+    assets = lw.tracking_assets_from_config(cfg_geo)
+    tl_default = lw.build_orbit_timeline(orbit_csv, assets, maneuvers=maneuvers, reference_t0_utc=ref_t0)
+    tl_geo = lw.build_orbit_timeline(
+        orbit_csv,
+        assets,
+        maneuvers=maneuvers,
+        reference_t0_utc=ref_t0,
+        use_geodetic_station_normal=True,
+        check_relay_earth_occlusion=True,
+    )
+    elev_diff = np.max(np.abs(tl_geo["ground_elevation_deg"] - tl_default["ground_elevation_deg"]))
+    assert 0.05 <= float(elev_diff) <= 0.30
+
+    # 3. Conical umbra <= cylindrical <= conical penumbra shadow duration, and batch matches scalar
+    t0_probe = parse_utc("2026-05-15T07:35:00Z")
+    durations = {}
+    for model in (lw.SHADOW_MODEL_CONICAL_UMBRA, lw.SHADOW_MODEL_CYLINDRICAL, lw.SHADOW_MODEL_CONICAL_PENUMBRA):
+        cfg_m = lw.config_from_payload({**f4_lw, "shadow_model": model})
+        plan_m = lw.prepare_scan_plan(tl_geo, maneuvers, cfg_m, jd_ref=lw._julian_date(t0_probe))
+        b_ok, b_metrics, b_fail = lw.evaluate_epochs_batch([t0_probe], plan=plan_m)[0]
+        s_ok, s_metrics, s_fail = lw._evaluate_candidate(t0_probe, timeline=tl_geo, maneuvers=maneuvers, config=cfg_m)
+        assert b_ok == s_ok and b_fail == s_fail
+        assert abs(b_metrics["longest_shadow_min"] - s_metrics["longest_shadow_min"]) <= 1e-6
+        assert abs(b_metrics["first_orbit_shadow_min"] - s_metrics["first_orbit_shadow_min"]) <= 1e-6
+        durations[model] = b_metrics["longest_shadow_min"]
+    assert durations[lw.SHADOW_MODEL_CONICAL_UMBRA] <= durations[lw.SHADOW_MODEL_CYLINDRICAL] <= durations[lw.SHADOW_MODEL_CONICAL_PENUMBRA]
+
+    # 4. Inclination table constraint + per-row custom threshold + multi-failure list
+    custom_rows = list(f4_lw["constraint_rows"]) + [
+        {
+            "enabled": True,
+            "name": "最大倾角限制",
+            "start_min": 0.0,
+            "end_min": 500.0,
+            "condition_type": lw.CONSTRAINT_TYPE_INCLINATION,
+            "operator": "<=",
+            "threshold": 10.0,
+            "asset_scope": "all",
+        }
+    ]
+    cfg_custom = lw.config_from_payload({**f4_lw, "constraint_rows": custom_rows})
+    assert cfg_custom.constraint_rows[-1]["threshold"] == 10.0
+    plan_c = lw.prepare_scan_plan(tl_default, maneuvers, cfg_custom, jd_ref=lw._julian_date(t0_probe))
+    b_ok, b_m, b_fail = lw.evaluate_epochs_batch([t0_probe + timedelta(minutes=30)], plan=plan_c)[0]
+    s_ok, s_m, s_fail = lw._evaluate_candidate(t0_probe + timedelta(minutes=30), timeline=tl_default, maneuvers=maneuvers, config=cfg_custom)
+    assert b_ok is False and s_ok is False
+    assert b_fail == s_fail == "最大倾角限制"
+    assert "最大倾角限制" in b_m["failed_constraints"]
+    assert b_m["failed_constraints"] == s_m["failed_constraints"]

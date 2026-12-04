@@ -8,11 +8,14 @@
 - `engine/engine_cli.py`：无头计算 CLI 入口（UTF-8 NDJSON 输入输出）
 - `engine/src/smart/services/launch_window.py`：发射窗口扫描核心算法（地影、地面站/中继星测控可见性、点火太阳角、轨道倾角约束评估与窗口合并）
 - `engine/src/smart/services/time_utils.py`：轻量 UTC 时间解析/格式化工具
-- `engine/tests/test_launch_window_cli.py`：CLI 与 F4 发射窗口回归测试
+- `engine/tests/test_launch_window_cli.py`：CLI、F4 发射窗口回归、批处理等价性与物理精度开关测试
+- `engine/tests/test_webui_server.py`：本地 WebUI 服务端与单窗口诊断接口测试
 - `engine/launch_window_engine.spec`：PyInstaller 打包配置
 - `presets/F4/`：F4 发射窗口预设配置（`launch_window.json`、`maneuver_strategy.json`、`full_orbit_history.csv`）
 - `scripts/build-engine.ps1`：本地独立引擎打包与冒烟测试脚本
+- `webui/`：本地零框架 WebUI 工作台（`server.py` + `static/` 5 大工程模块，支持 SSE 实时进度与上游自动发现）
 - `run_cli.bat`：CLI 便捷启动脚本（自动清空 `PYTHONPATH` / `PYTHONHOME`）
+- `run_webui.bat`：本地 WebUI 启动脚本（默认监听 `http://127.0.0.1:8766/`）
 
 ## 环境依赖
 
@@ -58,10 +61,27 @@
 - `defaults`：获取默认发射窗口配置与 F4 预设
 - `launch_window`：扫描可行发射窗口并输出 CSV 与甘特图数据
 
+### 4. 可选高精度与过滤配置项（`launch_window_config`）
+
+- `min_window_duration_min`（默认 `60.0`）：过滤短于该时长的可行发射窗口
+- `sample_step_min`（下限 `0.1` min）：扫描时间步长
+- `refine_window_boundaries`（默认 `false`）与 `boundary_refine_tol_s`（默认 `5.0`）：对粗扫检出的窗口前沿/后沿执行二分精化
+- `shadow_model`（默认 `"cylindrical"`）：地影模型，可选 `"cylindrical"`（圆柱）、`"conical_umbra"`（锥形本影）、`"conical_penumbra"`（锥形半影）
+- `use_geodetic_station_normal`（默认 `false`）：启用 WGS84 椭球面大地法向计算地面站仰角
+- `check_relay_earth_occlusion`（默认 `false`）：启用中继星视线地球遮挡检测
+
+## 本地 WebUI 工作台
+
+```powershell
+.\run_webui.bat
+```
+
+启动后访问 `http://127.0.0.1:8766/`，包含五大模块：发射窗口扫描、约束矩阵配置、测控站网管理、单窗口诊断分析、导出与星历归档，并支持自动发现同级目录 `1.变轨策略CLI\webui\runs\` 中的最新变轨结果。
+
 ## 运行单元测试
 
 ```powershell
 $env:PYTHONPATH = ""
 $env:PYTHONHOME = ""
-.\.venv\Scripts\python.exe -m pytest engine\tests\test_launch_window_cli.py -v
+.\.venv\Scripts\python.exe -m pytest engine\tests -v
 ```
