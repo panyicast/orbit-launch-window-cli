@@ -483,3 +483,79 @@ def test_oblate_earth_shadow_and_interpolated_boundaries() -> None:
     # 3. Verify webui/server.py has zero private lw_svc._ couplings
     server_src = (PROJECT_ROOT / "webui" / "server.py").read_text(encoding="utf-8")
     assert "lw_svc._" not in server_src
+
+
+def test_config_normalization_disabled_assets_and_fine_step_scan_end(tmp_path: Path) -> None:
+    from smart.services import launch_window as lw
+    from smart.services.time_utils import parse_utc
+
+    # 1. custom_* = None must normalize to [], not default presets
+    norm = lw.normalize_launch_window_config(
+        {
+            "custom_ground_stations": None,
+            "custom_relay_satellites": None,
+            "constraint_rows": [
+                {
+                    "enabled": True,
+                    "name": "bad_th",
+                    "start_min": 0.0,
+                    "end_min": 10.0,
+                    "condition_type": lw.CONSTRAINT_TYPE_THETA_S,
+                    "threshold": "not_a_number",
+                }
+            ],
+        }
+    )
+    assert norm["custom_ground_stations"] == []
+    assert norm["custom_relay_satellites"] == []
+    assert norm["constraint_rows"][0]["threshold"] is None
+
+    # 2. Missing +/- operator in constraint time expression raises ValueError
+    with pytest.raises(ValueError, match="missing"):
+        lw._resolve_constraint_time_value("T1_start T2_start", {"T1_start": 10.0, "T2_start": 20.0})
+    with pytest.raises(ValueError, match="missing"):
+        lw._resolve_constraint_time_value("10 20", {})
+
+    # 3. Explicitly disabling all ground & relay assets must not silently fall back to defaults
+    f4_lw = json.loads((PRESETS_F4 / "launch_window.json").read_text(encoding="utf-8"))
+    f4_strategy = json.loads((PRESETS_F4 / "maneuver_strategy.json").read_text(encoding="utf-8"))
+    orbit_csv = PRESETS_F4 / "full_orbit_history.csv"
+
+    all_disabled_cfg = lw.config_from_payload(
+        {
+            **f4_lw,
+            "start_utc": "2026-05-15T07:55:00Z",
+            "end_utc": "2026-05-15T08:05:00Z",
+            "sample_step_min": 5.0,
+            "ground_station_presets": [{**r, "enabled": False} for r in f4_lw["ground_station_presets"]],
+            "relay_satellite_presets": [{**r, "enabled": False} for r in f4_lw["relay_satellite_presets"]],
+            "custom_ground_stations": [],
+            "custom_relay_satellites": [],
+        }
+    )
+    wins_disabled, samples_disabled = lw.compute_launch_windows(
+        orbit_history_csv=orbit_csv,
+        maneuver_strategy=f4_strategy,
+        config=all_disabled_cfg,
+    )
+    assert wins_disabled == []
+    assert samples_disabled and all(not s["ok"] for s in samples_disabled)
+
+    # 4. Fine step (< 1 min) preserves exact step in scan_end_utc
+    res_fine = engine_cli.dispatch_request(
+        {
+            "command": "launch_window",
+            "payload": {
+                "orbit_history_csv": str(orbit_csv),
+                "maneuver_strategy": f4_strategy,
+                "launch_window_config": {
+                    **f4_lw,
+                    "start_utc": "2026-05-15T08:00:00Z",
+                    "end_utc": "2026-05-15T08:01:00Z",
+                    "sample_step_min": 0.5,
+                },
+                "output_dir": str(tmp_path / "fine_step"),
+            },
+        }
+    )
+    assert parse_utc(res_fine["scan_end_utc"]) == parse_utc("2026-05-15T08:01:30Z")

@@ -2477,15 +2477,24 @@
         $("json-editor-error").textContent = `JSON 语法错误：${e.message}`;
       }
     });
+    function applyValidatedConfigJson(rawText) {
+      const parsed = JSON.parse(rawText);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("配置 JSON 顶层必须为对象");
+      }
+      const baseDefaults = state.defaults?.launch_window || {};
+      state.config = JSON.parse(JSON.stringify({ ...baseDefaults, ...parsed }));
+    }
+
     $("btn-json-apply")?.addEventListener("click", () => {
       try {
-        state.config = JSON.parse($("json-editor-textarea").value);
+        applyValidatedConfigJson($("json-editor-textarea").value);
         $("json-modal").classList.add("hidden");
         updateBadges();
         renderActiveModule();
         toast("已应用 JSON 配置", "success");
       } catch (e) {
-        $("json-editor-error").textContent = `JSON 语法错误：${e.message}`;
+        $("json-editor-error").textContent = `JSON 配置无效：${e.message}`;
       }
     });
 
@@ -2495,7 +2504,7 @@
       const f = e.target.files?.[0];
       if (!f) return;
       try {
-        state.config = JSON.parse(await f.text());
+        applyValidatedConfigJson(await f.text());
         updateBadges();
         renderActiveModule();
         toast(`已导入配置：${f.name}`, "success");
@@ -2559,10 +2568,14 @@
     $("btn-health-close")?.addEventListener("click", () => $("health-modal").classList.add("hidden"));
     $("btn-preview-close")?.addEventListener("click", () => $("preview-modal").classList.add("hidden"));
 
+    let resizeTimer = null;
     window.addEventListener("resize", () => {
-      if (state.activeModule === "scan" || state.activeModule === "network" || state.activeModule === "diagnostics") {
-        renderActiveModule();
-      }
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (state.activeModule === "scan" || state.activeModule === "network" || state.activeModule === "diagnostics") {
+          renderActiveModule();
+        }
+      }, 150);
     });
   }
 

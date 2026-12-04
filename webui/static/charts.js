@@ -145,7 +145,7 @@ window.LWCharts = (function () {
 
       // Shortened crisp label
       let cleanLabel = String(row.label || "");
-      cleanLabel = cleanLabel.replace(/ - (无地影|中继星可见|地面站可见|太阳角)$/, "");
+      cleanLabel = cleanLabel.replace(/ - (无地影|中继星可见|地面站可见|地面站或中继星可见|太阳角|倾角)$/, "");
       svg += `<text x="12" y="${y + 16}" fill="${isComposite ? "#34d399" : "#cbd5e1"}" font-size="11.5" font-weight="${isComposite ? "600" : "400"}" font-family="Inter, Microsoft YaHei UI, sans-serif">${escHtml(cleanLabel)}</text>`;
 
       // Track baseline

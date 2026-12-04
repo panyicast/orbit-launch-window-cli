@@ -175,6 +175,9 @@ class EngineBridge:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                msg_id = msg.get("id")
+                if msg_id is not None and str(msg_id) != req_id:
+                    continue
                 msg_type = msg.get("type")
                 if msg_type == "progress":
                     if on_progress is not None:
@@ -261,11 +264,35 @@ def _is_safe_readable_path(target: Path) -> bool:
     return any(_is_path_within(target, r) for r in allowed_roots)
 
 
+def _is_upload_dir_name(name: str) -> bool:
+    return name.startswith("upload_") or "_upload_" in name
+
+
+def _resolve_run_subdir(run_id: str) -> Path | None:
+    clean_id = str(run_id or "").strip()
+    if not clean_id or clean_id in (".", "..") or Path(clean_id).name != clean_id:
+        return None
+    target = (RUNS_DIR / clean_id).resolve()
+    if target == RUNS_DIR.resolve() or not _is_path_within(target, RUNS_DIR) or not target.is_dir():
+        return None
+    return target
+
+
+def _parse_int_query(qs: dict[str, list[str]], key: str, default: int, *, min_value: int, max_value: int) -> int:
+    raw = (qs.get(key) or [str(default)])[0]
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"查询参数 {key} 必须为整数: {raw!r}") from exc
+    return max(min_value, min(max_value, val))
+
+
 def _create_run_dir(prefix: str = "launch_window") -> Path:
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:18]
     safe_prefix = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in prefix)[:32]
-    out_dir = (RUNS_DIR / f"{stamp}_{safe_prefix}").resolve()
+    dir_name = f"upload_{stamp}" if safe_prefix.startswith("upload_") else f"{stamp}_{safe_prefix}"
+    out_dir = (RUNS_DIR / dir_name).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     return out_dir
 
@@ -385,7 +412,7 @@ def _discover_upstream_runs(limit: int = 40) -> dict[str, Any]:
     # Also include any user-uploaded upstream pairs under webui/runs/upload_*
     if RUNS_DIR.is_dir():
         for d in sorted(
-            (p for p in RUNS_DIR.iterdir() if p.is_dir() and p.name.startswith("upload_")),
+            (p for p in RUNS_DIR.iterdir() if p.is_dir() and _is_upload_dir_name(p.name)),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         ):
@@ -646,7 +673,13 @@ def _compute_single_window_diagnostics(payload: dict[str, Any]) -> dict[str, Any
     cfg_dict = lw_svc.normalize_launch_window_config(payload.get("launch_window_config"))
     lw_cfg = lw_svc.config_from_payload(cfg_dict)
     assets = lw_svc.tracking_assets_from_config(lw_cfg)
-    if not assets:
+    has_configured_assets = bool(
+        lw_cfg.ground_station_presets
+        or lw_cfg.custom_ground_stations
+        or lw_cfg.relay_satellite_presets
+        or lw_cfg.custom_relay_satellites
+    )
+    if not assets and not has_configured_assets:
         assets = lw_svc.default_tracking_assets()
     maneuvers = lw_svc.parse_maneuver_intervals(maneuver_strategy)
     reference_t0_utc = lw_svc.reference_t0_utc_from_strategy(maneuver_strategy)
@@ -675,7 +708,7 @@ def _list_local_archives(limit: int = 30) -> list[dict[str, Any]]:
         return []
     entries: list[dict[str, Any]] = []
     dirs = sorted(
-        (p for p in RUNS_DIR.iterdir() if p.is_dir() and not p.name.startswith("upload_")),
+        (p for p in RUNS_DIR.iterdir() if p.is_dir() and not _is_upload_dir_name(p.name)),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
@@ -792,7 +825,7 @@ class LaunchWindowWebHandler(BaseHTTPRequestHandler):
 
             if path == "/api/upstream/orbit-preview":
                 fp_str = (qs.get("path") or [""])[0]
-                max_pts = int((qs.get("max_points") or ["900"])[0])
+                max_pts = _parse_int_query(qs, "max_points", 900, min_value=50, max_value=10000)
                 target = Path(fp_str).expanduser().resolve()
                 if not _is_safe_readable_path(target):
                     self._send_json({"ok": False, "error": "路径不在允许读取范围内"}, status=HTTPStatus.FORBIDDEN)
@@ -804,7 +837,7 @@ class LaunchWindowWebHandler(BaseHTTPRequestHandler):
                 fp_str = (qs.get("path") or [""])[0]
                 start_u = (qs.get("start_utc") or [""])[0]
                 end_u = (qs.get("end_utc") or [""])[0]
-                limit = int((qs.get("limit") or ["4000"])[0])
+                limit = _parse_int_query(qs, "limit", 4000, min_value=1, max_value=50000)
                 target = Path(fp_str).expanduser().resolve()
                 if not _is_safe_readable_path(target):
                     self._send_json({"ok": False, "error": "路径不在允许读取范围内"}, status=HTTPStatus.FORBIDDEN)
@@ -823,8 +856,8 @@ class LaunchWindowWebHandler(BaseHTTPRequestHandler):
 
             if path.startswith("/api/runs/") and path.endswith("/load"):
                 run_id = path[len("/api/runs/") : -len("/load")].strip("/")
-                run_dir = (RUNS_DIR / run_id).resolve()
-                if not _is_path_within(run_dir, RUNS_DIR) or not run_dir.is_dir():
+                run_dir = _resolve_run_subdir(run_id)
+                if run_dir is None:
                     self._send_json({"ok": False, "error": "归档目录不存在"}, status=HTTPStatus.NOT_FOUND)
                     return
                 snap_file = run_dir / "result_snapshot.json"
@@ -837,7 +870,7 @@ class LaunchWindowWebHandler(BaseHTTPRequestHandler):
 
             if path == "/api/preview":
                 fp_str = (qs.get("path") or [""])[0]
-                max_lines = min(300, max(10, int((qs.get("max_lines") or ["120"])[0])))
+                max_lines = _parse_int_query(qs, "max_lines", 120, min_value=10, max_value=300)
                 target = Path(fp_str).expanduser().resolve()
                 if not _is_safe_readable_path(target) or not target.is_file():
                     self._send_json({"ok": False, "error": "文件不可读取"}, status=HTTPStatus.FORBIDDEN)
@@ -879,8 +912,8 @@ class LaunchWindowWebHandler(BaseHTTPRequestHandler):
 
             if path == "/api/download-zip":
                 run_id = (qs.get("run_id") or [""])[0].strip()
-                run_dir = (RUNS_DIR / run_id).resolve()
-                if not run_id or not _is_path_within(run_dir, RUNS_DIR) or not run_dir.is_dir():
+                run_dir = _resolve_run_subdir(run_id)
+                if run_dir is None:
                     self.send_error(HTTPStatus.NOT_FOUND, "Archive run not found")
                     return
                 buf = io.BytesIO()
@@ -902,6 +935,10 @@ class LaunchWindowWebHandler(BaseHTTPRequestHandler):
                 return
 
             self._serve_static(path)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        except FileNotFoundError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.NOT_FOUND)
         except Exception as exc:
             self._send_json(
                 {"ok": False, "error": str(exc), "traceback": traceback.format_exc()},
@@ -930,18 +967,30 @@ class LaunchWindowWebHandler(BaseHTTPRequestHandler):
 
             if path == "/api/open-dir":
                 run_id = str(body.get("run_id") or "").strip()
-                target = (RUNS_DIR / run_id).resolve() if run_id else RUNS_DIR.resolve()
-                if not _is_path_within(target, RUNS_DIR) or not target.is_dir():
+                if run_id:
+                    target = _resolve_run_subdir(run_id)
+                else:
+                    target = RUNS_DIR.resolve() if RUNS_DIR.is_dir() else None
+                if target is None:
                     self._send_json({"ok": False, "error": "仅允许打开本地 runs 输出目录"}, status=HTTPStatus.FORBIDDEN)
                     return
                 if sys.platform == "win32":
                     os.startfile(str(target))  # type: ignore[attr-defined]
-                self._send_json({"ok": True, "data": {"opened": str(target)}})
+                    self._send_json({"ok": True, "data": {"opened": str(target)}})
+                else:
+                    self._send_json(
+                        {"ok": False, "error": "当前操作系统不支持自动打开本地文件管理器"},
+                        status=HTTPStatus.NOT_IMPLEMENTED,
+                    )
                 return
 
             self._send_json({"ok": False, "error": f"未知接口: {path}"}, status=HTTPStatus.NOT_FOUND)
         except PayloadTooLargeError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        except ValueError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        except FileNotFoundError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.NOT_FOUND)
         except Exception as exc:
             self._send_json(
                 {"ok": False, "error": str(exc), "traceback": traceback.format_exc()},
@@ -971,12 +1020,25 @@ class LaunchWindowWebHandler(BaseHTTPRequestHandler):
 
         orbit_csv = Path(str(payload.get("orbit_history_csv") or "")).expanduser().resolve()
         if not _is_safe_readable_path(orbit_csv) or not orbit_csv.is_file():
-            self._send_json({"ok": False, "error": f"轨道历史 CSV 不存在或不可访问: {orbit_csv}"}, status=HTTPStatus.BAD_REQUEST)
+            self._send_json({"ok": False, "error": f"轨道历史 CSV 不存在或不可访问: {orbit_csv}"}, status=HTTPStatus.FORBIDDEN)
+            return
+
+        raw_strategy = payload.get("maneuver_strategy")
+        validated_strategy: Any = raw_strategy
+        if isinstance(raw_strategy, (str, Path)):
+            sp = Path(raw_strategy).expanduser().resolve()
+            if not _is_safe_readable_path(sp) or not sp.is_file():
+                self._send_json({"ok": False, "error": f"变轨策略文件不存在或不可访问: {sp}"}, status=HTTPStatus.FORBIDDEN)
+                return
+            validated_strategy = str(sp)
+        elif not isinstance(raw_strategy, dict):
+            self._send_json({"ok": False, "error": "maneuver_strategy 必须为 JSON 对象或允许范围内的文件路径"}, status=HTTPStatus.BAD_REQUEST)
             return
 
         run_dir = _create_run_dir("lw")
         exec_payload = dict(payload)
         exec_payload["orbit_history_csv"] = str(orbit_csv)
+        exec_payload["maneuver_strategy"] = validated_strategy
         exec_payload["output_dir"] = str(run_dir)
 
         self.send_response(HTTPStatus.OK)

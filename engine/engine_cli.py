@@ -337,18 +337,18 @@ def _handle_launch_window(payload: dict[str, Any]) -> dict[str, Any]:
 
     gantt_rows = _merge_gantt_rows(samples)
     scan_start_utc = samples[0]["launch_utc"] if samples else lw_cfg.start_utc
-    scan_end_utc = (
-        gantt_rows[0]["segments"][-1]["end_utc"]
-        if gantt_rows and gantt_rows[0]["segments"]
-        else lw_cfg.end_utc
-    )
     if samples:
         last_ep = parse_utc(str(samples[-1]["launch_utc"]))
         if len(samples) >= 2:
-            step_s = max(60.0, (parse_utc(str(samples[1]["launch_utc"])) - parse_utc(str(samples[0]["launch_utc"]))).total_seconds())
+            step_s = max(
+                6.0,
+                (parse_utc(str(samples[1]["launch_utc"])) - parse_utc(str(samples[0]["launch_utc"]))).total_seconds(),
+            )
         else:
-            step_s = float(lw_cfg.sample_step_min) * 60.0
+            step_s = max(6.0, float(lw_cfg.sample_step_min) * 60.0)
         scan_end_utc = format_utc(last_ep + timedelta(seconds=step_s))
+    else:
+        scan_end_utc = lw_cfg.end_utc
 
     _emit_progress(len(samples), max(1, len(samples)), f"扫描完成：共找到 {len(window_rows)} 个可行发射窗口")
     return {

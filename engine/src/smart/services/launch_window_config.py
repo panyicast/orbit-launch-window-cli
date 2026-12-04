@@ -324,6 +324,8 @@ def _resolve_constraint_time_value(value: object, parameters: dict[str, float]) 
         if match is None:
             raise ValueError(f"unsupported expression {text!r}")
         sign_text, token = match.groups()
+        if saw_token and not sign_text:
+            raise ValueError(f"missing +/- operator in expression {text!r}")
         sign = -1.0 if sign_text == "-" else 1.0
         variable_match = _CONSTRAINT_TIME_VARIABLE_RE.fullmatch(token)
         if variable_match is not None:
@@ -375,14 +377,22 @@ def normalize_launch_window_config(payload: dict[str, Any] | None) -> dict[str, 
             result[key] = format_utc(str(source[key]))
         elif key == "constraint_rows":
             result[key] = _normalize_constraint_rows(source.get(key))
-        elif key in {"ground_station_presets", "custom_ground_stations"}:
-            result[key] = _normalize_tracking_asset_rows(source.get(key), default_ground_station_presets(), asset_type="ground")
-        elif key in {"relay_satellite_presets", "custom_relay_satellites"}:
+        elif key == "ground_station_presets":
+            result[key] = _normalize_tracking_asset_rows(
+                source.get(key),
+                default_ground_station_presets(),
+                asset_type="ground",
+            )
+        elif key == "custom_ground_stations":
+            result[key] = _normalize_tracking_asset_rows(source.get(key), [], asset_type="ground")
+        elif key == "relay_satellite_presets":
             result[key] = _normalize_tracking_asset_rows(
                 source.get(key),
                 default_relay_satellite_presets(),
                 asset_type="relay",
             )
+        elif key == "custom_relay_satellites":
+            result[key] = _normalize_tracking_asset_rows(source.get(key), [], asset_type="relay")
         elif key == "burn_sun_axis":
             result[key] = _normalize_burn_sun_axis(source[key])
         elif key == "shadow_model":
@@ -411,7 +421,7 @@ def _normalize_constraint_rows(value: object) -> list[dict[str, Any]]:
                         str(item.get("condition_type", CONSTRAINT_TYPE_THETA_S)),
                         enabled=bool(item.get("enabled", True)),
                         operator=str(item.get("operator", "")),
-                        threshold=None if item.get("threshold") in {None, ""} else float(item.get("threshold", 0.0)),
+                        threshold=_optional_float(item.get("threshold")),
                         asset_scope=str(item.get("asset_scope", CONSTRAINT_SCOPE_ALL)),
                     )
                 )

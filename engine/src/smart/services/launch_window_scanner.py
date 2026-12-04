@@ -1660,9 +1660,18 @@ def compute_launch_windows(
     assets: list[TrackingAsset] | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
 ) -> tuple[list[LaunchWindowResult], list[dict[str, Any]]]:
-    tracking_assets = assets if assets is not None else tracking_assets_from_config(config)
-    if not tracking_assets:
-        tracking_assets = default_tracking_assets()
+    if assets is not None:
+        tracking_assets = assets
+    else:
+        tracking_assets = tracking_assets_from_config(config)
+        has_configured_assets = bool(
+            config.ground_station_presets
+            or config.custom_ground_stations
+            or config.relay_satellite_presets
+            or config.custom_relay_satellites
+        )
+        if not tracking_assets and not has_configured_assets:
+            tracking_assets = default_tracking_assets()
     maneuvers = _maneuver_intervals(maneuver_strategy)
     reference_t0_utc = _reference_t0_utc_from_strategy(maneuver_strategy)
     timeline = build_orbit_timeline(

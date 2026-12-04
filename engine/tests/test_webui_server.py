@@ -190,3 +190,59 @@ def test_webui_static_fidelity_controls_and_hifi_diagnose(live_webui_url: str) -
     assert res["data"]["passed_count"] == 11
     # Conical penumbra + interpolation should reflect > 31 min longest shadow and fractional first-orbit shadow
     assert res["data"]["longest_shadow_min"] > 31.0
+
+
+def test_webui_security_validation_and_upload_discovery(live_webui_url: str) -> None:
+    import shutil
+
+    # 1. /api/run-stream must reject maneuver_strategy path outside allowed roots
+    bad_strat = str(PROJECT_ROOT / "README.md")
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        _post_json(
+            f"{live_webui_url}/api/run-stream",
+            {
+                "command": "launch_window",
+                "payload": {
+                    "orbit_history_csv": str(PRESETS_F4 / "full_orbit_history.csv"),
+                    "maneuver_strategy": bad_strat,
+                },
+            },
+        )
+    assert exc_info.value.code == 403
+
+    # 2. run_id="." must be rejected by /api/download-zip and /api/runs/./load
+    with pytest.raises(urllib.error.HTTPError) as exc_zip:
+        _NO_PROXY_OPENER.open(f"{live_webui_url}/api/download-zip?run_id=.", timeout=10)
+    assert exc_zip.value.code == 404
+
+    with pytest.raises(urllib.error.HTTPError) as exc_load:
+        _NO_PROXY_OPENER.open(f"{live_webui_url}/api/runs/./load", timeout=10)
+    assert exc_load.value.code == 404
+
+    # 3. Non-integer query param returns 400 rather than 500
+    good_csv = urllib.parse.quote(str(PRESETS_F4 / "full_orbit_history.csv"), safe="")
+    with pytest.raises(urllib.error.HTTPError) as exc_bad_int:
+        _NO_PROXY_OPENER.open(f"{live_webui_url}/api/upstream/orbit-preview?path={good_csv}&max_points=abc", timeout=10)
+    assert exc_bad_int.value.code == 400
+
+    # 4. /api/upload-upstream creates upload_* dir discovered by /api/upstream/runs and excluded from /api/runs
+    csv_text = (PRESETS_F4 / "full_orbit_history.csv").read_text(encoding="utf-8")
+    strat_obj = json.loads((PRESETS_F4 / "maneuver_strategy.json").read_text(encoding="utf-8"))
+    status, up_res = _post_json(
+        f"{live_webui_url}/api/upload-upstream",
+        {"orbit_history_csv_text": csv_text, "maneuver_strategy": strat_obj},
+    )
+    assert status == 200
+    assert up_res["ok"] is True
+    created_run_id = up_res["data"]["run_id"]
+    created_dir = Path(up_res["data"]["dir"])
+    assert created_run_id.startswith("upload_")
+    try:
+        _, up_list = _get_json(f"{live_webui_url}/api/upstream/runs")
+        assert any(r["run_id"] == created_run_id for r in up_list["data"]["runs"])
+
+        _, local_runs = _get_json(f"{live_webui_url}/api/runs")
+        assert all(r["run_id"] != created_run_id for r in local_runs["data"]["runs"])
+    finally:
+        if created_dir.is_dir():
+            shutil.rmtree(created_dir, ignore_errors=True)
